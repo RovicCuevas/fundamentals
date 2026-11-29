@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { PageHeader } from "@/components/ui/empty-state";
+import { FollowUpPanel } from "@/components/admin/follow-up-panel";
 import {
   createDentistPatientNote,
   deleteDentistPatientNote,
@@ -16,7 +17,13 @@ import {
 } from "@/lib/appointments";
 
 function appointmentStarted(appointment: Appointment) {
-  return new Date(`${appointment.date}T${appointment.startTime}:00`).getTime() <= Date.now();
+  if (appointment.canCompleteEarly === true) {
+    return true;
+  }
+
+  return new Date(
+    `${appointment.date}T${appointment.startTime}:00+08:00`
+  ).getTime() <= Date.now();
 }
 
 export default function WorkspacePage() {
@@ -316,6 +323,9 @@ export default function WorkspacePage() {
                       {updatingAppointmentId === appointment.id ? "Updating…" : "Mark completed"}
                     </button>
                   </div>
+                ) : null}
+                {appointment.status === "completed" ? (
+                  <FollowUpPanel appointment={appointment} />
                 ) : null}
               </article>
             ))}

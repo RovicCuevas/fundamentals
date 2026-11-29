@@ -21,7 +21,16 @@ import {
 
 const inputClass =
   "mt-1 w-full rounded-btn border border-border bg-white px-3 py-2.5 text-[13px] text-heading outline-none focus:border-primary focus:ring-2 focus:ring-primary/15";
-const initialService = { name: "", category: "", description: "", pricePhp: "", durationMin: "60", prepGuidelines: "" };
+const initialService = {
+  name: "",
+  category: "",
+  description: "",
+  pricePhp: "",
+  durationMin: "60",
+  prepGuidelines: "",
+  followUpEnabled: false,
+  followUpIntervalDays: "",
+};
 const initialDentist = {
   fullName: "",
   specialty: "",
@@ -203,30 +212,60 @@ export default function ClinicSetupPage() {
   }
 
   async function saveService(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setSavingService(true);
-    setError("");
-    setNotice("");
-    try {
-      const data = {
-        name: serviceForm.name,
-        category: serviceForm.category,
-        description: serviceForm.description,
-        pricePhp: Number(serviceForm.pricePhp),
-        durationMin: Number(serviceForm.durationMin),
-        prepGuidelines: serviceForm.prepGuidelines,
-      };
-      if (editingServiceId) await updateClinicService(editingServiceId, data);
-      else await createClinicService(data);
-      await refreshCatalog();
-      clearServiceForm();
-      setNotice(editingServiceId ? "Service updated." : "Service added.");
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not save this service.");
-    } finally {
-      setSavingService(false);
+  event.preventDefault();
+  setSavingService(true);
+  setError("");
+  setNotice("");
+
+  try {
+    const intervalDays = Number(serviceForm.followUpIntervalDays);
+
+    if (
+      serviceForm.followUpEnabled &&
+      (!Number.isInteger(intervalDays) ||
+        intervalDays < 1 ||
+        intervalDays > 365)
+    ) {
+      throw new Error(
+        "Enter a follow-up interval between 1 and 365 days."
+      );
     }
+
+    const data = {
+      name: serviceForm.name,
+      category: serviceForm.category,
+      description: serviceForm.description,
+      pricePhp: Number(serviceForm.pricePhp),
+      durationMin: Number(serviceForm.durationMin),
+      prepGuidelines: serviceForm.prepGuidelines,
+      followUpEnabled: serviceForm.followUpEnabled,
+      ...(serviceForm.followUpEnabled
+        ? { followUpIntervalDays: intervalDays }
+        : {}),
+    };
+
+    if (editingServiceId) {
+      await updateClinicService(editingServiceId, data);
+    } else {
+      await createClinicService(data);
+    }
+
+    await refreshCatalog();
+    clearServiceForm();
+
+    setNotice(
+      editingServiceId ? "Service updated." : "Service added."
+    );
+  } catch (cause) {
+    setError(
+      cause instanceof Error
+        ? cause.message
+        : "Could not save this service."
+    );
+  } finally {
+    setSavingService(false);
   }
+}
 
   async function saveDentist(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -351,6 +390,62 @@ export default function ClinicSetupPage() {
             <label className="block text-[12px] font-medium text-heading">Preparation guidelines
               <textarea className={inputClass} rows={2} maxLength={2000} value={serviceForm.prepGuidelines} onChange={(event) => setServiceForm({ ...serviceForm, prepGuidelines: event.target.value })} />
             </label>
+            {/* Follow-up settings */}
+            <div className="space-y-3 rounded-card border border-divider bg-white p-4">
+              <div>
+                <h4 className="text-[13px] font-semibold text-heading">
+                  Follow-up Settings
+                </h4>
+                <p className="mt-1 text-[11px] text-muted">
+                  Configure a suggested follow-up interval for this service.
+                </p>
+              </div>
+
+              <label className="flex cursor-pointer items-center gap-2 text-[12px] font-medium text-heading">
+                <input
+                  type="checkbox"
+                  className="h-4 w-4 accent-primary"
+                  checked={serviceForm.followUpEnabled}
+                  onChange={(event) =>
+                    setServiceForm({
+                      ...serviceForm,
+                      followUpEnabled: event.target.checked,
+                    })
+                  }
+                />
+                Enable follow-up recommendation
+              </label>
+
+              {serviceForm.followUpEnabled && (
+                <div>
+                  <label className="block text-[12px] font-medium text-heading">
+                    Follow-up interval (days)
+                    <input
+                      className={inputClass}
+                      type="number"
+                      min="1"
+                      max="365"
+                      step="1"
+                      required
+                      placeholder="e.g. 30"
+                      value={serviceForm.followUpIntervalDays}
+                      onChange={(event) =>
+                        setServiceForm({
+                          ...serviceForm,
+                          followUpIntervalDays: event.target.value,
+                        })
+                      }
+                    />
+                  </label>
+
+                  <p className="mt-2 text-[11px] text-muted">
+                    The assigned dentist must approve or customize
+                    the recommended follow-up date before reminders
+                    can be sent.
+                  </p>
+                </div>
+              )}
+            </div>
             <div className="flex flex-wrap gap-2">
               <button type="submit" disabled={savingService} className="inline-flex items-center gap-2 rounded-btn bg-primary px-4 py-2.5 text-[12px] font-semibold text-white disabled:opacity-60">
                 <Save size={15} /> {savingService ? "Saving..." : editingServiceId ? "Save service" : "Add service"}
@@ -370,10 +465,44 @@ export default function ClinicSetupPage() {
                   </div>
                   <p className="mt-1 text-[12px] text-muted">₱{service.pricePhp.toLocaleString("en-PH")} · {service.durationMin} min</p>
                   {service.description ? <p className="mt-1 text-[12px] text-muted">{service.description}</p> : null}
+                  {service.followUpEnabled &&
+                  service.followUpIntervalDays != null ? (
+                    <p className="mt-1 text-[11px] font-semibold text-primary">
+                      Suggested follow-up: {service.followUpIntervalDays} days
+                    </p>
+                  ) : (
+                    <p className="mt-1 text-[11px] text-muted">
+                      Follow-up recommendation disabled
+                    </p>
+                  )}
                 </div>
                 <div className="flex shrink-0 gap-1">
                   {service.active === false ? <button type="button" onClick={() => void restoreService(service)} className="rounded-btn p-2 text-primary hover:bg-tint-2" aria-label={`Restore ${service.name}`} title="Restore"><RotateCcw size={16} /></button> : <>
-                    <button type="button" onClick={() => { setServiceForm({ name: service.name, category: service.category, description: service.description, pricePhp: String(service.pricePhp), durationMin: String(service.durationMin), prepGuidelines: service.prepGuidelines }); setEditingServiceId(service.id); }} className="rounded-btn p-2 text-slate hover:bg-page" aria-label={`Edit ${service.name}`} title="Edit"><Pencil size={16} /></button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setServiceForm({
+                          name: service.name,
+                          category: service.category,
+                          description: service.description,
+                          pricePhp: String(service.pricePhp),
+                          durationMin: String(service.durationMin),
+                          prepGuidelines: service.prepGuidelines,
+                          followUpEnabled: Boolean(service.followUpEnabled),
+                          followUpIntervalDays:
+                            service.followUpIntervalDays != null
+                              ? String(service.followUpIntervalDays)
+                              : "",
+                        });
+
+                        setEditingServiceId(service.id);
+                      }}
+                      className="rounded-btn p-2 text-slate hover:bg-page"
+                      aria-label={`Edit ${service.name}`}
+                      title="Edit"
+                    >
+                      <Pencil size={16} />
+                    </button>
                     <button type="button" onClick={() => void archiveService(service)} className="rounded-btn p-2 text-danger hover:bg-danger-bg" aria-label={`Remove ${service.name}`} title="Remove"><Trash2 size={16} /></button>
                   </>}
                 </div>

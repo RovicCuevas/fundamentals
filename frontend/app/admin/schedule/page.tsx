@@ -24,7 +24,16 @@ function monthBounds(month: string) {
 }
 
 function appointmentStarted(appointment: Appointment) {
-  return new Date(`${appointment.date}T${appointment.startTime}:00`).getTime() <= Date.now();
+  return new Date(
+    `${appointment.date}T${appointment.startTime}:00+08:00`
+  ).getTime() <= Date.now();
+}
+
+function canCompleteAppointment(appointment: Appointment) {
+  return (
+    appointment.canCompleteEarly === true ||
+    appointmentStarted(appointment)
+  );
 }
 
 export default function AdminSchedulePage() {
@@ -104,7 +113,10 @@ export default function AdminSchedulePage() {
   );
 
   async function setStatus(appointment: Appointment, status: "confirmed" | "declined" | "completed" | "no_show") {
-    if ((status === "completed" || status === "no_show") && !appointmentStarted(appointment)) {
+    if (
+      (status === "completed" && !canCompleteAppointment(appointment)) ||
+      (status === "no_show" && !appointmentStarted(appointment))
+    ) {
       setError("This appointment cannot be completed before its start time.");
       return;
     }
@@ -239,7 +251,7 @@ export default function AdminSchedulePage() {
                     ) : null}
                     <button
                       type="button"
-                      disabled={updatingId === appointment.id || !appointmentStarted(appointment)}
+                      disabled={updatingId === appointment.id || !canCompleteAppointment(appointment)}
                       onClick={() => void setStatus(appointment, "completed")}
                       className="rounded-btn bg-primary px-3 py-2 text-[12px] font-semibold text-white hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
                     >

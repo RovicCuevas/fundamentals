@@ -1,3 +1,5 @@
+import nodemailer from "nodemailer";
+
 const TEMPLATES = {
   booking_received: {
     subject: "Booking request received",
@@ -27,6 +29,29 @@ const TEMPLATES = {
     subject: "Appointment reminder",
     body: ({ reference, date, startTime, start_time }) => `Reminder: appointment ${reference} is today, ${date} at ${startTime ?? start_time}.`,
   },
+
+  // Service-based follow-up reminder
+  follow_up_reminder: {
+    subject: "Dental follow-up reminder",
+    body: ({ patientName, recommendedDate, bookingUrl }) =>
+      `Dear ${patientName},
+
+This is a friendly reminder from SmartCare Dental Clinic.
+
+Your dentist has recommended a follow-up visit on or around ${recommendedDate}.
+
+Please log in to your patient portal to schedule your next appointment:
+
+${bookingUrl}
+
+If you have already scheduled your follow-up appointment, you may disregard this message.
+
+Thank you for trusting SmartCare Dental Clinic.
+
+Best regards,
+SmartCare Dental Clinic`,
+  },
+
   password_reset: {
     subject: "Reset your SmartCare password",
     body: ({ resetUrl }) => `Use this link to reset your password: ${resetUrl}`,
@@ -168,4 +193,3 @@ export function createNotifier({ db, config = {}, provider } = {}) {
 }
 
 export { TEMPLATES };
-import nodemailer from "nodemailer";

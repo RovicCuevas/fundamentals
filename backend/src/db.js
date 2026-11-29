@@ -139,6 +139,23 @@ function migrate(db) {
   CREATE INDEX IF NOT EXISTS idx_appt_patient ON appointments(patient_id, date);
   CREATE INDEX IF NOT EXISTS idx_appt_date ON appointments(date);
 
+  -- Service-based appointment follow-ups
+  CREATE TABLE IF NOT EXISTS appointment_follow_ups (
+    id INTEGER PRIMARY KEY,
+    appointment_id INTEGER NOT NULL UNIQUE
+      REFERENCES appointments(id) ON DELETE CASCADE,
+    recommended_date TEXT NOT NULL,
+    recommended_by INTEGER NOT NULL
+      REFERENCES users(id),
+    status TEXT NOT NULL DEFAULT 'active'
+      CHECK (status IN ('active', 'completed', 'cancelled')),
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE INDEX IF NOT EXISTS idx_follow_ups_due
+    ON appointment_follow_ups(status, recommended_date);
+
   CREATE TABLE IF NOT EXISTS dentist_reviews (
     id             INTEGER PRIMARY KEY,
     appointment_id INTEGER NOT NULL UNIQUE REFERENCES appointments(id) ON DELETE CASCADE,
@@ -320,6 +337,39 @@ function migrate(db) {
       `);
     });
   }
+
+  // Service-based follow-up settings
+  const serviceColumns = db.prepare("PRAGMA table_info(services)").all();
+
+  if (!serviceColumns.some((column) => column.name === "follow_up_enabled")) {
+    db.exec("ALTER TABLE services ADD COLUMN follow_up_enabled INTEGER NOT NULL DEFAULT 0 CHECK (follow_up_enabled IN (0,1))");
+  }
+
+  if (!serviceColumns.some((column) => column.name === "follow_up_interval_days")) {
+    db.exec("ALTER TABLE services ADD COLUMN follow_up_interval_days INTEGER CHECK (follow_up_interval_days BETWEEN 1 AND 365)");
+  }
+
+  // Link follow-up bookings to approved recommendations
+  const appointmentColumns = db.prepare("PRAGMA table_info(appointments)").all();
+
+  if (!appointmentColumns.some((column) => column.name === "follow_up_id")) {
+    db.exec(`
+      ALTER TABLE appointments
+      ADD COLUMN follow_up_id INTEGER
+      REFERENCES appointment_follow_ups(id)
+      ON DELETE SET NULL
+    `);
+  }
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_appointments_follow_up
+    ON appointments(follow_up_id);
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_appointments_follow_up_open
+    ON appointments(follow_up_id)
+    WHERE follow_up_id IS NOT NULL
+      AND status IN ('pending', 'confirmed', 'completed');
+  `);
 
   const messageColumns = db.prepare("PRAGMA table_info(messages)").all();
   if (!messageColumns.some((column) => column.name === "updated_at")) {

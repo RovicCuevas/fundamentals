@@ -17,8 +17,10 @@ import {
   submitAppointmentReview,
   updateAppointmentStatus,
   verifyAppointmentPayment,
+  getAppointmentFollowUp,
   type Appointment,
-} from "@/lib/appointments";
+  type AppointmentFollowUpResponse,
+  } from "@/lib/appointments";
 
 type AppointmentScope = "upcoming" | "past";
 
@@ -63,6 +65,150 @@ const statusStyles: Record<Appointment["status"], string> = {
 
 function statusLabel(status: Appointment["status"]) {
   return status.replace("_", " ");
+}
+
+function PatientFollowUp({
+  appointmentId,
+  refreshKey,
+}: {
+  appointmentId: number;
+  refreshKey: number;
+}) {
+  const [data, setData] =
+    useState<AppointmentFollowUpResponse | null>(null);
+
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+
+    setData(null);
+    setError("");
+
+    getAppointmentFollowUp(appointmentId)
+      .then((result) => {
+        if (!cancelled) {
+          setData(result);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setError("Could not load follow-up recommendation.");
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [appointmentId, refreshKey]);
+
+  if (error) {
+    return (
+      <p className="mt-3 text-[12px] text-muted">
+        {error}
+      </p>
+    );
+  }
+
+  if (!data?.followUp) return null;
+
+  const followUp = data.followUp;
+  const booking = data.booking;
+
+  if (followUp.status === "cancelled") return null;
+
+  const isCompleted =
+    followUp.status === "completed" ||
+    booking?.status === "completed";
+
+  const displayStatus = isCompleted
+    ? "completed"
+    : booking?.status ?? "active";
+
+  const canBook =
+    followUp.status === "active" && !booking;
+
+  return (
+    <section className="mt-4 rounded-card border border-primary/20 bg-primary/5 p-4">
+
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-[14px] font-semibold text-primary">
+          Recommended Follow-up
+        </h3>
+
+        <span
+          className={`rounded-pill px-3 py-1 text-[11px] font-semibold capitalize ${
+            displayStatus === "active"
+              ? "bg-success/10 text-success"
+              : statusStyles[displayStatus]
+          }`}
+        >
+          {displayStatus}
+        </span>
+      </div>
+
+      <p className="mt-2 text-[12px] text-muted">
+        Recommended follow-up date:
+      </p>
+
+      <p className="mt-1 text-[18px] font-semibold text-primary">
+        {formatAppointmentDate(followUp.recommendedDate)}
+      </p>
+
+      {booking && (
+        <div className="mt-3 rounded-card border border-border bg-white p-3">
+
+          <p className="text-[12px] font-semibold text-heading">
+            Booked appointment
+          </p>
+
+          <p className="mt-1 text-[13px] text-slate">
+            {formatAppointmentDate(booking.date)}
+            {" · "}
+            {formatAppointmentTime(booking.startTime)}
+          </p>
+
+          {booking.status === "pending" && (
+            <p className="mt-2 text-[12px] text-warning">
+              Your follow-up appointment is awaiting confirmation.
+            </p>
+          )}
+
+          {booking.status === "confirmed" && (
+            <p className="mt-2 text-[12px] text-success">
+              Your follow-up appointment is confirmed.
+            </p>
+          )}
+
+        </div>
+      )}
+
+      {isCompleted && (
+        <p className="mt-3 text-[12px] font-semibold text-success">
+          Follow-up treatment completed.
+        </p>
+      )}
+
+      {canBook && (
+        <>
+          <p className="mt-2 text-[12px] leading-relaxed text-muted">
+            Please schedule your next appointment based on your
+            dentist&apos;s recommendation. Eligible patients may
+            receive automated email reminders before the
+            recommended date.
+          </p>
+
+          <Link
+            href={`/patient/book?followUpFrom=${appointmentId}`}
+            className="mt-3 inline-flex rounded-btn bg-primary px-4 py-2.5 text-[12px] font-semibold text-white hover:bg-primary/90"
+          >
+            Book follow-up appointment
+          </Link>
+        </>
+      )}
+
+    </section>
+  );
 }
 
 function VisitReview({
@@ -491,6 +637,12 @@ export function PatientAppointments() {
               </div>
             ) : null}
             {appointment.statusReason ? <p className="mt-3 text-[12px] text-muted">Clinic note: {appointment.statusReason}</p> : null}
+            {appointment.status === "completed" ? (
+              <PatientFollowUp
+                appointmentId={appointment.id}
+                refreshKey={refreshKey}
+              />
+            ) : null}
             {appointment.status === "completed" ? appointment.patientReview ? (
               <div className="mt-4 rounded-card border border-divider bg-page/50 p-4">
                 <div className="flex items-center gap-2">

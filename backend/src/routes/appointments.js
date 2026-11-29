@@ -11,6 +11,12 @@ import {
   assertPatientFree, assertServiceDentist, assertSlotBookable, BOOKING_DURATION_MIN, getDentistOrThrow, getServiceOrThrow, purgeExpiredHolds,
 } from "../services/scheduling.js";
 import { refundAppointmentDeposit, syncAppointmentPayment } from "./payments.js";
+import {
+  calculateFollowUpDate,
+  getAppointmentFollowUp,
+  getServiceFollowUpSettings,
+  createAppointmentFollowUp,
+} from "../services/follow-up.js";
 
 // from-status -> allowed next statuses
 const TRANSITIONS = {
@@ -39,6 +45,22 @@ function canAccess(ctx, row) {
   if (user.role === "patient") return patientOfUser(db, user.id)?.id === row.patient_id;
   if (user.role === "dentist") return dentistOfUser(db, user.id)?.id === row.dentist_id;
   return false;
+}
+
+function appointmentViewForUser(ctx, row, patientReview) {
+  const view = appointmentView(
+    row,
+    patientReview,
+    clinicNow(ctx.config),
+    ctx.config
+  );
+
+  return {
+    ...view,
+    canCompleteEarly:
+      view.canCompleteEarly === true &&
+      ["dentist", "admin"].includes(ctx.user.role),
+  };
 }
 
 function hoursUntilAppointment(ctx, row) {
@@ -124,6 +146,7 @@ export default function register(router) {
       date: { type: "date", required: true }, startTime: { type: "time", required: true },
       notes: { type: "string", max: 500 }, holdId: { type: "int" },
       patientId: { type: "int" }, source: { type: "enum", values: ["walk_in", "messenger"] },
+      followUpFrom: { type: "int", min: 1 },
     });
 
     let patient, source, status;
@@ -137,7 +160,63 @@ export default function register(router) {
     }
 
     const row = tx(ctx.db, () => {
-      const service = getServiceOrThrow(ctx.db, d.serviceId);
+    let followUpId = null;
+
+    if (d.followUpFrom != null) {
+      const original = ctx.db.prepare(
+        "SELECT * FROM appointments WHERE id = ?"
+      ).get(d.followUpFrom);
+
+      if (!original || original.patient_id !== patient.id) {
+        throw notFound("Appointment");
+      }
+
+      const followUp = getAppointmentFollowUp(
+        ctx.db,
+        original.id
+      );
+
+      if (
+        original.status !== "completed" ||
+        !followUp ||
+        followUp.status !== "active"
+      ) {
+        throw conflict(
+          "invalid_follow_up",
+          "This follow-up recommendation is no longer active."
+        );
+      }
+
+      if (original.service_id !== d.serviceId) {
+        throw invalid("Invalid follow-up service", {
+          serviceId: "Select the recommended service.",
+        });
+      }
+
+      if (d.date <= original.date) {
+        throw invalid("Invalid follow-up date", {
+          date: "Choose a date after the original appointment.",
+        });
+      }
+
+      const existingBooking = ctx.db.prepare(
+        `SELECT id FROM appointments
+        WHERE follow_up_id = ?
+        AND status IN ('pending', 'confirmed', 'completed')
+        LIMIT 1`
+      ).get(followUp.id);
+
+      if (existingBooking) {
+        throw conflict(
+          "follow_up_already_booked",
+          "A booking already exists for this follow-up."
+        );
+      }
+
+      followUpId = followUp.id;
+    }
+
+    const service = getServiceOrThrow(ctx.db, d.serviceId);
       getDentistOrThrow(ctx.db, d.dentistId);
       assertServiceDentist(ctx.db, service, d.dentistId);
       if (d.holdId) consumeHold(ctx, d.holdId, d);
@@ -157,9 +236,35 @@ export default function register(router) {
         }
       }
       const r = ctx.db.prepare(
-        `INSERT INTO appointments (reference, patient_id, dentist_id, service_id, date, start_time, end_time, status, source, notes, created_by)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-      ).run(newReference(ctx.db), patient.id, d.dentistId, d.serviceId, d.date, d.startTime, endTime, status, source, d.notes ?? null, ctx.user.id);
+        `INSERT INTO appointments (
+          reference,
+          patient_id,
+          dentist_id,
+          service_id,
+          date,
+          start_time,
+          end_time,
+          status,
+          source,
+          notes,
+          created_by,
+          follow_up_id
+        )
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+      ).run(
+        newReference(ctx.db),
+        patient.id,
+        d.dentistId,
+        d.serviceId,
+        d.date,
+        d.startTime,
+        endTime,
+        status,
+        source,
+        d.notes ?? null,
+        ctx.user.id,
+        followUpId
+      );
       ctx.db.prepare("DELETE FROM slot_holds WHERE user_id = ?").run(ctx.user.id);
       return getAppointmentRow(ctx.db, r.lastInsertRowid);
     });
@@ -180,7 +285,7 @@ export default function register(router) {
         });
       }
     }
-    return created(appointmentView(row, undefined, clinicNow(ctx.config), ctx.config));
+    return created(appointmentViewForUser(ctx, row, undefined));
   });
 
   // ---------- list ----------
@@ -229,16 +334,16 @@ export default function register(router) {
     const rows = ctx.db.prepare(`${APPT_SELECT} ${clause} ORDER BY a.date ${order}, a.start_time ${order} LIMIT ? OFFSET ?`)
       .all(...args, q.pageSize, (q.page - 1) * q.pageSize);
     const items = rows.map((row) => {
-      if (ctx.user.role !== "patient") return appointmentView(row, undefined, clinicNow(ctx.config), ctx.config);
+      if (ctx.user.role !== "patient") return appointmentViewForUser(ctx, row, undefined);
       const review = ctx.db.prepare(
         "SELECT rating, comment, is_public, created_at FROM dentist_reviews WHERE appointment_id = ? AND patient_id = ?",
       ).get(row.id, row.patient_id);
-      return appointmentView(row, review ? {
+      return appointmentViewForUser(ctx, row, review ? {
         rating: review.rating,
         comment: review.comment,
         isPublic: Boolean(review.is_public),
         createdAt: review.created_at,
-      } : null, clinicNow(ctx.config), ctx.config);
+      } : null);
     });
     return { items, total, page: q.page, pageSize: q.pageSize };
   });
@@ -275,10 +380,150 @@ export default function register(router) {
     return created(review);
   });
 
+    // ---------- follow-up recommendation ----------
+
+    router.get("/api/appointments/:id/follow-up", requireAuth, (ctx) => {
+    const row = getAppointmentRow(ctx.db, ctx.params.id);
+
+    if (!canAccess(ctx, row)) {
+      throw notFound("Appointment");
+    }
+
+    const settings = getServiceFollowUpSettings(
+      ctx.db,
+      row.service_id,
+    );
+
+    const followUp = getAppointmentFollowUp(ctx.db, row.id);
+
+    // Retrieve the existing linked follow-up booking.
+    const booking = followUp
+      ? ctx.db.prepare(
+          `SELECT id, status, date, start_time
+          FROM appointments
+          WHERE follow_up_id = ?
+            AND patient_id = ?
+            AND status IN ('pending', 'confirmed', 'completed')
+          LIMIT 1`,
+        ).get(followUp.id, row.patient_id)
+      : null;
+
+    const suggestedDate =
+      row.status === "completed" &&
+      settings?.enabled &&
+      settings.intervalDays
+        ? calculateFollowUpDate(row.date, settings.intervalDays)
+        : null;
+
+    return {
+      appointmentId: row.id,
+      appointmentStatus: row.status,
+      enabled: settings?.enabled ?? false,
+      intervalDays: settings?.intervalDays ?? null,
+      suggestedDate,
+      followUp: followUp
+        ? {
+            id: followUp.id,
+            recommendedDate: followUp.recommended_date,
+            status: followUp.status,
+            createdAt: followUp.created_at,
+          }
+        : null,
+
+      booking: booking
+        ? {
+            id: booking.id,
+            status: booking.status,
+            date: booking.date,
+            startTime: booking.start_time,
+          }
+        : null,
+    };
+  });
+
+  router.post(
+    "/api/appointments/:id/follow-up",
+    requireRole("dentist", "admin"),
+    (ctx) => {
+      const data = parse(ctx.body, {
+        recommendedDate: {
+          type: "date",
+          required: true,
+        },
+      });
+
+      const row = getAppointmentRow(ctx.db, ctx.params.id);
+
+      if (!canAccess(ctx, row)) {
+        throw notFound("Appointment");
+      }
+
+      const dentist = ctx.db.prepare(
+        `SELECT d.id
+         FROM dentists d
+         JOIN users u ON u.id = d.user_id
+         WHERE d.id = ?
+           AND d.user_id = ?
+           AND d.active = 1
+           AND u.active = 1`,
+      ).get(row.dentist_id, ctx.user.id);
+
+      if (!dentist) {
+        throw forbidden(
+          "Only the assigned dentist can recommend a follow-up",
+        );
+      }
+
+      if (row.status !== "completed") {
+        throw conflict(
+          "follow_up_not_allowed",
+          "Appointment must be completed first",
+        );
+      }
+
+      const today = clinicNow(ctx.config).date;
+
+      if (
+        data.recommendedDate <= row.date ||
+        data.recommendedDate < today
+      ) {
+        throw invalid("Invalid follow-up date", {
+          recommendedDate:
+            "Choose a date after the original appointment and not in the past",
+        });
+      }
+
+      const followUp = tx(ctx.db, () => {
+        const existing = getAppointmentFollowUp(ctx.db, row.id);
+
+        if (existing) {
+          throw conflict(
+            "follow_up_exists",
+            "A follow-up recommendation already exists",
+          );
+        }
+
+        return createAppointmentFollowUp(ctx.db, {
+          appointmentId: row.id,
+          recommendedBy: ctx.user.id,
+          recommendedDate: data.recommendedDate,
+        });
+      });
+
+      return created({
+        id: followUp.id,
+        appointmentId: followUp.appointment_id,
+        recommendedDate: followUp.recommended_date,
+        status: followUp.status,
+        createdAt: followUp.created_at,
+      });
+    },
+  );
+
   router.get("/api/appointments/:id", requireAuth, (ctx) => {
     const row = getAppointmentRow(ctx.db, ctx.params.id);
     if (!canAccess(ctx, row)) throw notFound("Appointment"); // don't reveal existence
-    return appointmentView(row, undefined, clinicNow(ctx.config), ctx.config);
+    return appointmentViewForUser(ctx, row, undefined);
   });
 
   router.get("/api/notifications", requireAuth, (ctx) => {
@@ -321,7 +566,7 @@ export default function register(router) {
       if (payment?.status === "pending" || payment?.status === "paid" || transaction) {
         await syncAppointmentPayment(ctx, row.id);
         row = getAppointmentRow(ctx.db, row.id);
-        if (row.status === "confirmed") return appointmentView(row, undefined, clinicNow(ctx.config), ctx.config);
+        if (row.status === "confirmed") return appointmentViewForUser(ctx, row, undefined);
       }
     }
     if (!TRANSITIONS[row.status]?.includes(status)) {
@@ -343,8 +588,37 @@ export default function register(router) {
     }
     const now = clinicNow(ctx.config);
     const startsAt = `${row.date} ${row.start_time}`;
-    if ((status === "completed" || status === "no_show") && startsAt > `${now.date} ${now.time}`) {
-      throw conflict("too_early", "Only today's or past appointments can be marked completed or no-show");
+    // Allow early completion only for authorized defense test accounts.
+    const allowEarlyCompletion =
+      ctx.config.defenseMode === true &&
+      ctx.config.defenseTestEnvironment === true &&
+      status === "completed" &&
+      ["dentist", "admin"].includes(ctx.user.role) &&
+      (() => {
+        const patientUser = ctx.db.prepare(
+          `SELECT u.email
+          FROM patients p
+          JOIN users u ON u.id = p.user_id
+          WHERE p.id = ?
+            AND u.active = 1`
+        ).get(row.patient_id);
+
+        const email = String(patientUser?.email || "")
+          .trim()
+          .toLowerCase();
+
+        return ctx.config.defenseAllowedEmails.includes(email);
+      })();
+
+    if (
+      !allowEarlyCompletion &&
+      (status === "completed" || status === "no_show") &&
+      startsAt > `${now.date} ${now.time}`
+    ) {
+      throw conflict(
+        "too_early",
+        "Only today's or past appointments can be marked completed or no-show"
+      );
     }
     if (ctx.user.role === "patient" && startsAt <= `${now.date} ${now.time}`) {
       throw conflict("too_late", "This appointment has already started. Please contact the clinic.");
@@ -375,8 +649,34 @@ export default function register(router) {
         ctx.user.role === "patient" ? "patient_cancellation" : "clinic_cancellation",
       );
     }
-    ctx.db.prepare("UPDATE appointments SET status = ?, status_reason = ?, updated_at = datetime('now') WHERE id = ?").run(status, reason ?? null, row.id);
-    const updated = getAppointmentRow(ctx.db, row.id);
+      const updated = tx(ctx.db, () => {
+    // Update the appointment status.
+    ctx.db.prepare(
+      `UPDATE appointments
+      SET status = ?,
+          status_reason = ?,
+          updated_at = datetime('now')
+      WHERE id = ?`,
+    ).run(status, reason ?? null, row.id);
+
+    // Close the linked follow-up recommendation
+    // when the follow-up appointment is completed.
+    if (status === "completed") {
+      ctx.db.prepare(
+        `UPDATE appointment_follow_ups
+        SET status = 'completed',
+            updated_at = datetime('now')
+        WHERE id = (
+          SELECT follow_up_id
+          FROM appointments
+          WHERE id = ?
+        )
+        AND status = 'active'`,
+      ).run(row.id);
+    }
+
+    return getAppointmentRow(ctx.db, row.id);
+  });
     notify(ctx, updated);
     if (status === "confirmed" || status === "cancelled") {
       const patientUserId = ctx.db.prepare("SELECT user_id FROM patients WHERE id = ?").get(updated.patient_id)?.user_id;
@@ -398,7 +698,7 @@ export default function register(router) {
       }
     }
     return {
-      ...appointmentView(updated, undefined, clinicNow(ctx.config), ctx.config),
+      ...appointmentViewForUser(ctx, updated, undefined),
       ...(refund ? { cancellation: { refundStatus: refund.status, refundAmountPhp: refund.amountCentavos / 100 } } : {}),
     };
   });
@@ -424,7 +724,7 @@ export default function register(router) {
       ).run(row.id);
       return getAppointmentRow(ctx.db, row.id);
     });
-    return appointmentView(updated, undefined, clinicNow(ctx.config), ctx.config);
+    return appointmentViewForUser(ctx, updated, undefined);
   });
 
   // ---------- reschedule ----------
@@ -444,6 +744,26 @@ export default function register(router) {
           "cancellation_policy",
           `Patient cancellations and rescheduling are free until ${ctx.config.patientCancelRescheduleHours} hours before the appointment.`,
         );
+      }
+      // Ensure a rescheduled follow-up remains after
+      // the original appointment date.
+      const originalAppointment = ctx.db.prepare(
+        `SELECT original.date
+        FROM appointments booked
+        JOIN appointment_follow_ups f
+          ON f.id = booked.follow_up_id
+        JOIN appointments original
+          ON original.id = f.appointment_id
+        WHERE booked.id = ?`,
+      ).get(row.id);
+
+      if (
+        originalAppointment &&
+        d.date <= originalAppointment.date
+      ) {
+        throw invalid("Invalid follow-up date", {
+          date: "Choose a date after the original appointment.",
+        });
       }
       const dentistId = d.dentistId ?? row.dentist_id;
       getDentistOrThrow(ctx.db, dentistId);
@@ -477,6 +797,6 @@ export default function register(router) {
         });
       }
     }
-    return appointmentView(updated, undefined, clinicNow(ctx.config), ctx.config);
+    return appointmentViewForUser(ctx, updated, undefined);
   });
 }

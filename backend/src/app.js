@@ -8,6 +8,7 @@ import { parseCookies, verifyToken, RateLimiter } from "./lib/security.js";
 import { seedIfEmpty } from "./seed.js";
 import { expireUnpaidPendingAppointments, markOverdueAppointmentsNeedsAttention, sendAppointmentReminders } from "./services/appointment-lifecycle.js";
 import { createNotifier } from "./services/notifier.js";
+import { sendFollowUpReminders } from "./services/follow-up.js";
 
 import authRoutes from "./routes/auth.js";
 import catalogRoutes from "./routes/services.js";
@@ -44,6 +45,7 @@ export function createApp(overrides = {}) {
   app.markOverdueAppointmentsNeedsAttention = () => markOverdueAppointmentsNeedsAttention(app);
   app.expireUnpaidPendingAppointments = () => expireUnpaidPendingAppointments(app);
   app.sendAppointmentReminders = () => sendAppointmentReminders(app);
+  app.sendFollowUpReminders = () => sendFollowUpReminders(app);
 
   router.get("/api/health", () => ({
     status: "ok",
@@ -66,22 +68,39 @@ export function createApp(overrides = {}) {
   }
 
   if (config.seedOnStart) seedIfEmpty(app);
+
   app.markOverdueAppointmentsNeedsAttention();
   app.expireUnpaidPendingAppointments();
+
   app.sendAppointmentReminders().catch((error) => {
     console.error("Could not send appointment reminders", error);
   });
+
+  // Check follow-up reminders when the backend starts.
+  app.sendFollowUpReminders().catch((error) => {
+    console.error("Could not send follow-up reminders", error);
+  });
+
+  // Existing scheduler: runs every 60 seconds.
   const noShowTimer = setInterval(() => {
     try {
       app.markOverdueAppointmentsNeedsAttention();
       app.expireUnpaidPendingAppointments();
+
       app.sendAppointmentReminders().catch((error) => {
         console.error("Could not send appointment reminders", error);
       });
+
+      // Check for eligible follow-up reminders.
+      app.sendFollowUpReminders().catch((error) => {
+        console.error("Could not send follow-up reminders", error);
+      });
+
     } catch (error) {
-      console.error("Could not refresh overdue appointment attention", error);
+      console.error("Could not refresh appointment lifecycle", error);
     }
   }, 60_000);
+
   noShowTimer.unref();
 
   const server = http.createServer((req, res) => {

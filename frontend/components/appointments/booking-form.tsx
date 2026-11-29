@@ -9,6 +9,8 @@ import {
   formatAppointmentTime,
   getAvailabilityCalendar,
   getDayAvailability,
+  getAppointment,
+  getAppointmentFollowUp,
   getDentists,
   getPaymentConfig,
   getServices,
@@ -57,6 +59,8 @@ export function BookingForm() {
   const [dentists, setDentists] = useState<Dentist[]>([]);
   const [serviceId, setServiceId] = useState("");
   const [dentistId, setDentistId] = useState("");
+  const [followUpFrom, setFollowUpFrom] = useState<number | null>(null);
+  const [followUpServiceId, setFollowUpServiceId] = useState<number | null>(null);
   const [step, setStep] = useState(0);
   const [month, setMonth] = useState(currentMonth);
   const [selectedDate, setSelectedDate] = useState("");
@@ -101,11 +105,60 @@ export function BookingForm() {
   useEffect(() => {
     let cancelled = false;
     Promise.all([getServices(), getDentists(), getPaymentConfig()])
-      .then(([serviceResult, dentistResult, paymentConfig]) => {
+      .then(async ([serviceResult, dentistResult, paymentConfig]) => {
         if (cancelled) return;
         setServices(serviceResult.items);
         setDentists(dentistResult.items);
+        const params = new URLSearchParams(window.location.search);
+        const followUpFrom = Number(params.get("followUpFrom"));
+
         setServiceId(String(serviceResult.items[0]?.id ?? ""));
+
+        if (Number.isSafeInteger(followUpFrom) && followUpFrom > 0) {
+          try {
+            const [originalAppointment, recommendation] = await Promise.all([
+              getAppointment(followUpFrom),
+              getAppointmentFollowUp(followUpFrom),
+            ]);
+
+            if (cancelled) return;
+
+            if (
+              originalAppointment.status === "completed" &&
+              recommendation.followUp?.status === "active"
+            ) {
+              const followUpService = serviceResult.items.find(
+                (service) => service.id === originalAppointment.service.id
+              );
+
+              if (followUpService) {
+                setFollowUpFrom(followUpFrom);
+                setFollowUpServiceId(followUpService.id);
+                setServiceId(String(followUpService.id));
+
+                const followUpDentist = dentistResult.items.find(
+                  (dentist) =>
+                    dentist.id === originalAppointment.dentist.id &&
+                    (!isOrthodontic(followUpService) || /petil/i.test(dentist.name))
+                );
+
+                if (followUpDentist) {
+                  setDentistId(String(followUpDentist.id));
+                }
+              } else {
+                setError("The previous service is no longer available.");
+              }
+            } else {
+              setError("This follow-up recommendation is no longer active.");
+            }
+          } catch {
+            if (!cancelled) {
+              setError("Could not load the follow-up details.");
+            }
+          }
+        }
+
+        if (cancelled) return;
         setPaymentEnabled(paymentConfig.enabled);
         setPaymentConfigMessage(paymentConfig.message ?? "");
         setPaymentMethods(paymentConfig.paymentMethods);
@@ -211,12 +264,29 @@ export function BookingForm() {
 
   async function submitBooking(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const params = new URLSearchParams(window.location.search);
+
+    if (
+      loadingCatalog ||
+      (params.has("followUpFrom") && followUpFrom === null)
+    ) {
+      setError("Could not validate the follow-up recommendation. Please return to your appointments and try again.");
+      return;
+    }
     if (!paymentEnabled) {
       setError("Online payment is not configured yet. Please contact the clinic to book.");
       return;
     }
     if (!selectedService || !selectedDentist || !selectedDate || !selectedTime) {
       setError("Complete all booking steps before continuing to payment.");
+      return;
+    }
+
+        if (
+      followUpFrom !== null &&
+      selectedService.id !== followUpServiceId
+    ) {
+      setError("Please select the recommended service for this follow-up appointment.");
       return;
     }
 
@@ -233,13 +303,14 @@ export function BookingForm() {
       });
       holdId = hold.id;
       appointment = await createAppointment({
-        serviceId: selectedService.id,
-        dentistId: selectedDentist.id,
-        date: selectedDate,
-        startTime: selectedTime,
-        notes: notes.trim() || undefined,
-        holdId,
-      });
+      serviceId: selectedService.id,
+      dentistId: selectedDentist.id,
+      date: selectedDate,
+      startTime: selectedTime,
+      notes: notes.trim() || undefined,
+      holdId,
+      followUpFrom: followUpFrom ?? undefined,
+    });
       const payment = await startPaymentCheckout(appointment.id);
       window.location.assign(payment.checkoutUrl);
     } catch (requestError) {

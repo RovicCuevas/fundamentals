@@ -67,6 +67,15 @@ export function loadConfig(overrides = {}) {
     corsOrigins: parseCorsOrigins(env.CORS_ORIGIN || "http://localhost:3000"),
     clinicTz: env.CLINIC_TZ || "Asia/Manila",
     demoMode: bool(env.DEMO_MODE, false),
+    // Academic defense demonstration settings
+    defenseMode: bool(env.DEFENSE_MODE, false),
+    defenseTestEnvironment: bool(env.DEFENSE_TEST_ENVIRONMENT, false),
+    demoFirstReminderMinutes: num(env.DEMO_FIRST_REMINDER_MINUTES, 1),
+    demoSecondReminderMinutes: num(env.DEMO_SECOND_REMINDER_MINUTES, 3),
+    defenseAllowedEmails: (env.DEFENSE_ALLOWED_EMAILS || "")
+      .split(",")
+      .map((email) => email.trim().toLowerCase())
+      .filter(Boolean),
     seedOnStart: bool(env.SEED_ON_START, !isProd),
     cookieSecure: bool(env.COOKIE_SECURE, isProd),
     bootstrapAdminEmail: env.BOOTSTRAP_ADMIN_EMAIL || "allyssagrace@gmail.com",
@@ -147,7 +156,41 @@ export function loadConfig(overrides = {}) {
     throw new Error("OCR_SPACE_TIMEOUT_MS must be an integer between 1000 and 60000");
   }
   if (config.isProd && config.demoMode) {
-    throw new Error("DEMO_MODE must be false when NODE_ENV=production");
+  throw new Error("DEMO_MODE must be false when NODE_ENV=production");
+}
+
+  // Validate academic defense settings.
+  if (config.defenseMode) {
+    if (!config.defenseTestEnvironment) {
+      throw new Error(
+        "DEFENSE_MODE requires a dedicated test environment"
+      );
+    }
+
+    if (
+      !Number.isInteger(config.demoFirstReminderMinutes) ||
+      config.demoFirstReminderMinutes < 1
+    ) {
+      throw new Error(
+        "DEMO_FIRST_REMINDER_MINUTES must be a positive integer"
+      );
+    }
+
+    if (
+      !Number.isInteger(config.demoSecondReminderMinutes) ||
+      config.demoSecondReminderMinutes <= config.demoFirstReminderMinutes
+    ) {
+      throw new Error(
+        "DEMO_SECOND_REMINDER_MINUTES must be greater than DEMO_FIRST_REMINDER_MINUTES"
+      );
+    }
+
+    if (!config.defenseAllowedEmails.length) {
+      throw new Error(
+        "DEFENSE_ALLOWED_EMAILS must contain authorized test email addresses"
+      );
+    }
+  
   }
   if (config.isProd && !env.CORS_ORIGIN) {
     throw new Error("CORS_ORIGIN must list the deployed frontend origin when NODE_ENV=production");

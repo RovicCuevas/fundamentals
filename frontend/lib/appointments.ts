@@ -9,6 +9,10 @@ export type Service = {
   durationMin: number;
   prepGuidelines: string;
   active?: boolean;
+
+  // Follow-up configuration
+  followUpEnabled?: boolean;
+  followUpIntervalDays?: number | null;
 };
 
 export type Dentist = {
@@ -42,9 +46,18 @@ export type Appointment = {
   endTime: string;
   notes: string | null;
   statusReason: string | null;
+  canCompleteEarly?: boolean;
   patient: { id: number; code: string; fullName: string; phone: string | null; hasAccount: boolean };
   dentist: { id: number; name: string; specialty: string };
-  service: { id: number; name: string; category: string; pricePhp: number; durationMin: number };
+  service: {
+    id: number;
+    name: string;
+    category: string;
+    pricePhp: number;
+    durationMin: number;
+    followUpEnabled?: boolean;
+    followUpIntervalDays?: number | null;
+  };
   payment: {
     status: string;
     depositAmountPhp: number;
@@ -287,6 +300,12 @@ export function getAppointments(query: string) {
   );
 }
 
+export function getAppointment(appointmentId: number) {
+  return apiRequest<Appointment>(
+    `/api/appointments/${appointmentId}`,
+  );
+}
+
 export type PatientProfile = {
   id: number;
   code: string;
@@ -440,6 +459,7 @@ export function createAppointment(input: {
   holdId?: number;
   patientId?: number;
   source?: "walk_in" | "messenger";
+  followUpFrom?: number;
 }) {
   return apiRequest<Appointment>("/api/appointments", {
     method: "POST",
@@ -492,4 +512,53 @@ export function formatAppointmentTime(time: string) {
     hour: "numeric",
     minute: "2-digit",
   });
+}
+
+// ---------- Follow-up recommendations ----------
+
+export type AppointmentFollowUp = {
+  id: number;
+  recommendedDate: string;
+  status: "active" | "completed" | "cancelled";
+  createdAt: string;
+};
+
+export type FollowUpBooking = {
+  id: number;
+  status: Appointment["status"];
+  date: string;
+  startTime: string;
+};
+
+export type AppointmentFollowUpResponse = {
+  appointmentId: number;
+  appointmentStatus: Appointment["status"];
+  enabled: boolean;
+  intervalDays: number | null;
+  suggestedDate: string | null;
+  followUp: AppointmentFollowUp | null;
+  booking: FollowUpBooking | null;
+};
+
+// Retrieve the follow-up recommendation.
+export function getAppointmentFollowUp(appointmentId: number) {
+  return apiRequest<AppointmentFollowUpResponse>(
+    `/api/appointments/${appointmentId}/follow-up`,
+  );
+}
+
+// Save a dentist-approved follow-up recommendation.
+export function createAppointmentFollowUp(
+  appointmentId: number,
+  recommendedDate: string,
+) {
+  return apiRequest<
+    AppointmentFollowUp & { appointmentId: number }
+  >(
+    `/api/appointments/${appointmentId}/follow-up`,
+    {
+      method: "POST",
+      body: JSON.stringify({ recommendedDate }),
+    },
+  );
 }
