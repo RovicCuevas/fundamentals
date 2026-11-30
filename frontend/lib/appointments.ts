@@ -312,8 +312,26 @@ export type PatientProfile = {
   fullName: string;
   phone: string | null;
   email: string | null;
+  birthDate?: string | null;
+  sex?: "female" | "male" | "other" | null;
   medicalNotes?: string | null;
 };
+
+export function getMyPatientProfile() {
+  return apiRequest<PatientProfile>("/api/patients/me");
+}
+
+export function updateMyPatientProfile(input: {
+  fullName?: string;
+  birthDate?: string | null;
+  sex?: "female" | "male" | "other" | null;
+  phone?: string;
+}) {
+  return apiRequest<PatientProfile>("/api/patients/me", {
+    method: "PATCH",
+    body: JSON.stringify(input),
+  });
+}
 
 export function searchPatients(query: string) {
   return apiRequest<{ items: PatientProfile[]; total: number }>(

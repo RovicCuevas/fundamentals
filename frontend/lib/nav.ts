@@ -22,6 +22,7 @@ export const patientNav: NavItem[] = [
   { href: "/patient/book", label: "Book Appointment", icon: "calendar" },
   { href: "/patient/appointments", label: "My Appointments", icon: "clipboard" },
   { href: "/patient/messages", label: "Messages", icon: "messages" },
+  { href: "/patient/profile", label: "Profile Settings", icon: "settings" },
 ];
 
 export const clerkNav: NavItem[] = [

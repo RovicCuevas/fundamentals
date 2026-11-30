@@ -1,4 +1,5 @@
 import { notFound } from "../lib/errors.js";
+import { tx } from "../db.js";
 import { created, requireRole } from "../lib/router.js";
 import { iso } from "../lib/time.js";
 import { parse, parseQuery } from "../lib/validate.js";
@@ -35,9 +36,82 @@ const dentistNoteView = (note) => ({
   updatedAt: iso(note.updated_at),
 });
 
-// Business rule: ONLY the Clerk can create, search, and update patient profiles.
+// Staff can manage patient records.
+// Patients can view and update their own personal profile.
 export default function register(router) {
   router.get("/api/patients/me", requireRole("patient"), (ctx) => patientView(requirePatientProfile(ctx.db, ctx.user), ctx.config));
+    router.patch("/api/patients/me", requireRole("patient"), (ctx) => {
+    const cur = requirePatientProfile(ctx.db, ctx.user);
+
+    const data = parse(ctx.body, {
+      fullName: {
+        type: "string",
+        min: 2,
+        max: 120,
+      },
+      birthDate: {
+        type: "birthDate",
+        nullable: true,
+      },
+      sex: {
+        type: "enum",
+        values: ["female", "male", "other"],
+        nullable: true,
+      },
+      phone: {
+        type: "phone",
+      },
+    });
+
+    const fullName = data.fullName ?? cur.full_name;
+
+    const birthDate =
+      data.birthDate === undefined
+        ? cur.birth_date
+        : data.birthDate;
+
+    const sex =
+      data.sex === undefined
+        ? cur.sex
+        : data.sex;
+
+    const phone = data.phone ?? cur.phone;
+
+    tx(ctx.db, () => {
+      ctx.db.prepare(
+        `UPDATE patients
+         SET full_name = ?,
+             birth_date = ?,
+             sex = ?,
+             phone = ?,
+             updated_at = datetime('now')
+         WHERE id = ? AND user_id = ?`,
+      ).run(
+        fullName,
+        birthDate,
+        sex,
+        phone,
+        cur.id,
+        ctx.user.id
+      );
+
+      ctx.db.prepare(
+        `UPDATE users
+         SET full_name = ?,
+             phone = ?
+         WHERE id = ? AND role = 'patient'`,
+      ).run(
+        fullName,
+        phone,
+        ctx.user.id
+      );
+    });
+
+    return patientView(
+      requirePatientProfile(ctx.db, ctx.user),
+      ctx.config
+    );
+  });
 
   router.get("/api/patients", requireRole("clerk", "admin"), (ctx) => {
     const q = parseQuery(ctx.query, {
