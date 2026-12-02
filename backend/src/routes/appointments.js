@@ -8,7 +8,7 @@ import {
   APPT_SELECT, appointmentView, dentistOfUser, getAppointmentRow, getPatientOrThrow, patientOfUser, requirePatientProfile,
 } from "../services/lookup.js";
 import {
-  assertPatientFree, assertServiceDentist, assertSlotBookable, BOOKING_DURATION_MIN, getDentistOrThrow, getServiceOrThrow, purgeExpiredHolds,
+  assertPatientFree, assertServiceDentist, assertSlotBookable, BOOKING_DURATION_MIN, getDaySlots, getDentistOrThrow, getServiceOrThrow, purgeExpiredHolds,
 } from "../services/scheduling.js";
 import { refundAppointmentDeposit, syncAppointmentPayment } from "./payments.js";
 import {
@@ -330,7 +330,7 @@ export default function register(router) {
     }
     const order = (q.order ?? (q.scope === "upcoming" ? "asc" : "desc")).toUpperCase();
     const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
-    const total = ctx.db.prepare(`SELECT COUNT(*) AS n FROM (${APPT_SELECT} ${clause})`).get(...args).n;
+    const total = ctx.db.prepare(`SELECT COUNT(*) AS n FROM (${APPT_SELECT} ${clause}) AS appointment_rows`).get(...args).n;
     const rows = ctx.db.prepare(`${APPT_SELECT} ${clause} ORDER BY a.date ${order}, a.start_time ${order} LIMIT ? OFFSET ?`)
       .all(...args, q.pageSize, (q.page - 1) * q.pageSize);
     const items = rows.map((row) => {
@@ -586,38 +586,27 @@ export default function register(router) {
     ) {
       throw conflict("deposit_required", "The 50% online booking deposit must be paid before confirmation.");
     }
+
     const now = clinicNow(ctx.config);
     const startsAt = `${row.date} ${row.start_time}`;
-    // Allow early completion only for authorized defense test accounts.
-    const allowEarlyCompletion =
-      ctx.config.defenseMode === true &&
-      ctx.config.defenseTestEnvironment === true &&
+    const endsAt = `${row.date} ${row.end_time}`;
+    const currentDateTime = `${now.date} ${now.time}`;
+
+    // Allow early completion only for authorized defense test patients.
+    const canCompleteEarly =
       status === "completed" &&
-      ["dentist", "admin"].includes(ctx.user.role) &&
-      (() => {
-        const patientUser = ctx.db.prepare(
-          `SELECT u.email
-          FROM patients p
-          JOIN users u ON u.id = p.user_id
-          WHERE p.id = ?
-            AND u.active = 1`
-        ).get(row.patient_id);
+      appointmentViewForUser(ctx, row, undefined).canCompleteEarly === true;
 
-        const email = String(patientUser?.email || "")
-          .trim()
-          .toLowerCase();
-
-        return ctx.config.defenseAllowedEmails.includes(email);
-      })();
-
+    // Normal appointments must reach their scheduled end time
+    // before they can be marked completed or no-show.
     if (
-      !allowEarlyCompletion &&
       (status === "completed" || status === "no_show") &&
-      startsAt > `${now.date} ${now.time}`
+      endsAt > currentDateTime &&
+      !canCompleteEarly
     ) {
       throw conflict(
         "too_early",
-        "Only today's or past appointments can be marked completed or no-show"
+        "This appointment cannot be marked completed or no-show before its scheduled end time."
       );
     }
     if (ctx.user.role === "patient" && startsAt <= `${now.date} ${now.time}`) {
@@ -678,14 +667,18 @@ export default function register(router) {
     return getAppointmentRow(ctx.db, row.id);
   });
     notify(ctx, updated);
-    if (status === "confirmed" || status === "cancelled") {
+    if (status === "confirmed" || status === "cancelled" || status === "completed") {
       const patientUserId = ctx.db.prepare("SELECT user_id FROM patients WHERE id = ?").get(updated.patient_id)?.user_id;
       if (patientUserId) {
         try {
           await ctx.app.notifier.send({
             userId: patientUserId,
             appointmentId: updated.id,
-            template: status === "confirmed" ? "appointment_confirmed" : "appointment_cancelled",
+            template: status === "confirmed"
+              ? "appointment_confirmed"
+              : status === "cancelled"
+                ? "appointment_cancelled"
+                : "appointment_completed",
             data: updated,
           });
         } catch (error) {
@@ -703,7 +696,7 @@ export default function register(router) {
     };
   });
 
-  router.post("/api/appointments/:id/abandon-payment", requireRole("patient"), (ctx) => {
+  router.post("/api/appointments/:id/abandon-payment", requireRole("patient"), async (ctx) => {
     const updated = tx(ctx.db, () => {
       const row = getAppointmentRow(ctx.db, ctx.params.id);
       if (!canAccess(ctx, row)) throw notFound("Appointment");
@@ -724,7 +717,41 @@ export default function register(router) {
       ).run(row.id);
       return getAppointmentRow(ctx.db, row.id);
     });
+    const patientUserId = ctx.db.prepare("SELECT user_id FROM patients WHERE id = ?").get(updated.patient_id)?.user_id;
+    if (patientUserId) {
+      try {
+        await ctx.app.notifier.send({
+          userId: patientUserId,
+          appointmentId: updated.id,
+          template: "appointment_cancelled",
+          data: updated,
+          dedupeKey: `appointment:${updated.id}:cancelled:payment-abandoned`,
+        });
+      } catch (error) {
+        console.error("Could not send payment-abandonment cancellation notification", {
+          appointmentId: updated.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
     return appointmentViewForUser(ctx, updated, undefined);
+  });
+
+  router.get("/api/appointments/:id/availability", requireRole("patient", "clerk", "admin"), (ctx) => {
+    const q = parseQuery(ctx.query, { date: { type: "date", required: true } });
+    const row = getAppointmentRow(ctx.db, ctx.params.id);
+    if (!canAccess(ctx, row)) throw notFound("Appointment");
+    if (!["pending", "confirmed"].includes(row.status)) {
+      throw conflict("invalid_transition", "Only pending or confirmed appointments can be rescheduled");
+    }
+    const availability = getDaySlots(ctx.app, {
+      dentistId: row.dentist_id,
+      date: q.date,
+      durationMin: BOOKING_DURATION_MIN,
+      holdOwnerUserId: ctx.user.id,
+      ignoreApptId: row.id,
+    });
+    return { date: q.date, dentistId: row.dentist_id, ...availability };
   });
 
   // ---------- reschedule ----------
@@ -733,10 +760,14 @@ export default function register(router) {
       date: { type: "date", required: true }, startTime: { type: "time", required: true },
       dentistId: { type: "int" }, holdId: { type: "int" },
     });
+    let previousDate;
+    let previousStartTime;
     const updated = tx(ctx.db, () => {
       const row = getAppointmentRow(ctx.db, ctx.params.id);
       if (!canAccess(ctx, row)) throw notFound("Appointment");
       if (!["pending", "confirmed"].includes(row.status)) throw conflict("invalid_transition", "Only pending or confirmed appointments can be rescheduled");
+      previousDate = row.date;
+      previousStartTime = row.start_time;
       const now = clinicNow(ctx.config);
       if (`${row.date} ${row.start_time}` <= `${now.date} ${now.time}`) throw conflict("too_late", "This appointment has already started");
       if (ctx.user.role === "patient" && hoursUntilAppointment(ctx, row) < ctx.config.patientCancelRescheduleHours) {
@@ -787,7 +818,7 @@ export default function register(router) {
           userId: patientUserId,
           appointmentId: updated.id,
           template: "appointment_rescheduled",
-          data: updated,
+          data: { ...updated, previousDate, previousStartTime },
           dedupeKey: `appointment:${updated.id}:rescheduled:${updated.date}:${updated.start_time}`,
         });
       } catch (error) {

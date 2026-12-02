@@ -11,6 +11,7 @@ export type NavItem = {
     | "chart"
     | "barChart"
     | "messages"
+    | "users"
     | "settings"
     | "help"
     | "logout";
@@ -22,6 +23,7 @@ export const patientNav: NavItem[] = [
   { href: "/patient/book", label: "Book Appointment", icon: "calendar" },
   { href: "/patient/appointments", label: "My Appointments", icon: "clipboard" },
   { href: "/patient/messages", label: "Messages", icon: "messages" },
+  { href: "/patient/profile", label: "Profile Settings", icon: "settings" },
 ];
 
 export const clerkNav: NavItem[] = [
@@ -30,10 +32,11 @@ export const clerkNav: NavItem[] = [
 ];
 
 export const adminNav: NavItem[] = [
+  { href: "/admin", label: "Admin Analytics & Capacity", icon: "barChart" },
   { href: "/admin/schedule", label: "Appointment Calendar", icon: "calendarDays" },
   { href: "/admin/walk-ins", label: "Walk-in Booking", icon: "userPlus" },
+  { href: "/admin/patients", label: "Patients", icon: "users" },
   { href: "/admin/messages", label: "Patient Messages", icon: "messages" },
   { href: "/admin/clinic-setup", label: "Clinic Setup", icon: "settings" },
   { href: "/admin/workspace", label: "Chairside Clinical Workspace", icon: "stethoscope" },
-  { href: "/admin", label: "Admin Analytics & Capacity", icon: "barChart" },
 ];

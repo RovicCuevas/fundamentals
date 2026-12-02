@@ -57,11 +57,21 @@ function migrate(db) {
     medical_notes     TEXT,
     dentist_notes     TEXT,
     is_demo           INTEGER NOT NULL DEFAULT 0 CHECK (is_demo IN (0,1)),
+    archived          INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0,1)),
     created_by        INTEGER REFERENCES users(id),
     created_at        TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at        TEXT NOT NULL DEFAULT (datetime('now'))
   );
   CREATE INDEX IF NOT EXISTS idx_patients_name ON patients(full_name COLLATE NOCASE);
+
+  CREATE TABLE IF NOT EXISTS patient_audit_log (
+    actor_id    INTEGER NOT NULL REFERENCES users(id),
+    occurred_at TEXT NOT NULL DEFAULT (datetime('now')),
+    action      TEXT NOT NULL CHECK (action IN ('create','edit','archive','restore','delete','export')),
+    patient_id  INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_patient_audit_patient_time
+    ON patient_audit_log(patient_id, occurred_at);
 
   CREATE TABLE IF NOT EXISTS dentist_patient_notes (
     id          INTEGER PRIMARY KEY,
@@ -179,18 +189,35 @@ function migrate(db) {
     template       TEXT NOT NULL,
     recipient      TEXT NOT NULL,
     dedupe_key     TEXT NOT NULL UNIQUE,
-    status         TEXT NOT NULL CHECK (status IN ('sent','failed')),
+    status         TEXT NOT NULL CHECK (status IN ('sent','failed','sending')),
     created_at     TEXT NOT NULL DEFAULT (datetime('now')),
     sent_at        TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_notification_log_appointment
     ON notification_log(appointment_id, template);
+  CREATE TABLE IF NOT EXISTS password_reset_otps (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    email TEXT NOT NULL,
+    otp_hash TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count BETWEEN 0 AND 5),
+    used_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_password_reset_otps_email_created
+    ON password_reset_otps(email, created_at);
+  CREATE INDEX IF NOT EXISTS idx_password_reset_otps_email_expires
+    ON password_reset_otps(email, expires_at);
+  CREATE INDEX IF NOT EXISTS idx_password_reset_otps_user_expires
+    ON password_reset_otps(user_id, expires_at);
   CREATE TABLE IF NOT EXISTS password_reset_tokens (
     id INTEGER PRIMARY KEY,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     token_hash TEXT NOT NULL UNIQUE,
     expires_at TEXT NOT NULL,
     used_at TEXT,
+    otp_id INTEGER REFERENCES password_reset_otps(id),
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
   CREATE INDEX IF NOT EXISTS idx_password_reset_tokens_user ON password_reset_tokens(user_id, expires_at);
@@ -312,6 +339,46 @@ function migrate(db) {
   );
 
   `);
+
+  const passwordResetTokenColumns = db.prepare("PRAGMA table_info(password_reset_tokens)").all();
+  if (!passwordResetTokenColumns.some((column) => column.name === "otp_id")) {
+    db.exec("ALTER TABLE password_reset_tokens ADD COLUMN otp_id INTEGER REFERENCES password_reset_otps(id)");
+  }
+
+  const notificationReservationMigration = "20261201_notification_log_sending_state";
+  if (!db.prepare("SELECT 1 FROM schema_migrations WHERE id = ?").get(notificationReservationMigration)) {
+    tx(db, () => {
+      const notificationTable = db.prepare(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'notification_log'",
+      ).get();
+      if (notificationTable && !notificationTable.sql.includes("'sending'")) {
+        db.exec(`
+          DROP INDEX IF EXISTS idx_notification_log_appointment;
+          ALTER TABLE notification_log RENAME TO notification_log_legacy;
+          CREATE TABLE notification_log (
+            id             INTEGER PRIMARY KEY,
+            appointment_id INTEGER REFERENCES appointments(id) ON DELETE CASCADE,
+            user_id        INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            channel        TEXT NOT NULL CHECK (channel IN ('email','sms')),
+            template       TEXT NOT NULL,
+            recipient      TEXT NOT NULL,
+            dedupe_key     TEXT NOT NULL UNIQUE,
+            status         TEXT NOT NULL CHECK (status IN ('sent','failed','sending')),
+            created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+            sent_at        TEXT
+          );
+          INSERT INTO notification_log
+            (id, appointment_id, user_id, channel, template, recipient, dedupe_key, status, created_at, sent_at)
+          SELECT id, appointment_id, user_id, channel, template, recipient, dedupe_key, status, created_at, sent_at
+          FROM notification_log_legacy;
+          DROP TABLE notification_log_legacy;
+          CREATE INDEX idx_notification_log_appointment
+            ON notification_log(appointment_id, template);
+        `);
+      }
+      db.prepare("INSERT INTO schema_migrations (id) VALUES (?)").run(notificationReservationMigration);
+    });
+  }
 
   const paymentTable = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'appointment_payments'").get();
   if (paymentTable && !paymentTable.sql.includes("'refunded'")) {
@@ -458,6 +525,13 @@ function migrate(db) {
   const patientColumns = db.prepare("PRAGMA table_info(patients)").all();
   if (!patientColumns.some((column) => column.name === "is_demo")) {
     db.exec("ALTER TABLE patients ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0 CHECK (is_demo IN (0,1))");
+  }
+  if (!patientColumns.some((column) => column.name === "archived")) {
+    db.exec("ALTER TABLE patients ADD COLUMN archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0,1))");
+  }
+  const patientArchiveAuditMigration = "20261202_add_patient_archive_and_audit_log";
+  if (!db.prepare("SELECT 1 FROM schema_migrations WHERE id = ?").get(patientArchiveAuditMigration)) {
+    db.prepare("INSERT INTO schema_migrations (id) VALUES (?)").run(patientArchiveAuditMigration);
   }
   const demoPatientMigration = "20261018_mark_seeded_demo_patient_profiles";
   if (!db.prepare("SELECT 1 FROM schema_migrations WHERE id = ?").get(demoPatientMigration)) {

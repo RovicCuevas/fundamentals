@@ -1,12 +1,21 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+const payMongoSecretWasInProcessEnv = Object.hasOwn(process.env, "PAYMONGO_SECRET_KEY");
+let payMongoEnvFileLoaded = false;
 try {
   const configDirectory = path.dirname(fileURLToPath(import.meta.url));
   process.loadEnvFile(path.resolve(configDirectory, "..", ".env"));
+  payMongoEnvFileLoaded = true;
 } catch (error) {
   if (error.code !== "ENOENT") throw error;
 }
+
+const defaultPayMongoSecretSource = payMongoSecretWasInProcessEnv
+  ? "process.env"
+  : payMongoEnvFileLoaded && Object.hasOwn(process.env, "PAYMONGO_SECRET_KEY")
+    ? "backend/.env"
+    : "missing";
 
 export const COOKIE_NAME = "sc_token";
 
@@ -15,8 +24,41 @@ const num = (v, d) => (v === undefined || v === "" || Number.isNaN(Number(v)) ? 
 const ALLOWED_PAYMONGO_METHODS = new Set(["card", "gcash", "grab_pay", "paymaya"]);
 const NOTIFICATION_PROVIDERS = new Set(["console", "brevo-api", "brevo-smtp"]);
 
+function normalizePayMongoSecretKey(value) {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  const quote = trimmed[0];
+  if ((quote === "'" || quote === '"') && trimmed.endsWith(quote)) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+export function getPayMongoKeyMetadata(config) {
+  const key = typeof config.payMongoSecretKey === "string" ? config.payMongoSecretKey : "";
+  const prefixType = !key
+    ? "none"
+    : key.startsWith("sk_test_")
+      ? "test"
+      : key.startsWith("sk_live_")
+        ? "live"
+        : "invalid";
+  return {
+    loaded: Boolean(key),
+    prefixType,
+    length: key.length,
+    source: config.payMongoSecretKeySource || "unknown",
+  };
+}
+
+export function validatePayMongoConfig(config) {
+  if (!/^sk_(test|live)_[A-Za-z0-9_-]+$/.test(config.payMongoSecretKey)) {
+    throw new Error("PAYMONGO_SECRET_KEY is required and must be a valid sk_test_ or sk_live_ secret key.");
+  }
+}
+
 function parsePayMongoMethods(value) {
-  if (value === undefined || value.trim() === "") return ["card", "gcash", "grab_pay", "paymaya"];
+  if (value === undefined || value.trim() === "") return ["card", "gcash", "paymaya"];
   const methods = [...new Set(value.split(",").map((method) => method.trim()).filter(Boolean))];
   const invalid = methods.filter((method) => !ALLOWED_PAYMONGO_METHODS.has(method));
   if (!methods.length || invalid.length) {
@@ -80,7 +122,7 @@ export function loadConfig(overrides = {}) {
     cookieSecure: bool(env.COOKIE_SECURE, isProd),
     bootstrapAdminEmail: env.BOOTSTRAP_ADMIN_EMAIL || "allyssagrace@gmail.com",
     bootstrapAdminPassword: env.BOOTSTRAP_ADMIN_PASSWORD || "",
-    payMongoSecretKey: env.PAYMONGO_SECRET_KEY || "",
+    payMongoSecretKey: env.PAYMONGO_SECRET_KEY ?? "",
     payMongoWebhookSecret: env.PAYMONGO_WEBHOOK_SECRET || "",
     payMongoPaymentMethods: parsePayMongoMethods(env.PAYMONGO_PAYMENT_METHODS),
     frontendUrl: env.FRONTEND_URL || "http://localhost:3000",
@@ -112,6 +154,10 @@ export function loadConfig(overrides = {}) {
     ...overrides,
   };
   config.brevoApiKey = config.brevoApiKey.trim();
+  config.payMongoSecretKey = normalizePayMongoSecretKey(config.payMongoSecretKey);
+  config.payMongoSecretKeySource = Object.hasOwn(overrides, "payMongoSecretKey")
+    ? "override"
+    : defaultPayMongoSecretSource;
 
   if (!config.jwtSecret || config.jwtSecret.length < 32) {
     if (!config.allowInsecureDevSecret || config.isProd) {

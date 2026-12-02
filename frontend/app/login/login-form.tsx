@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { X } from "lucide-react";
+import { Eye, EyeOff, X } from "lucide-react";
 import { toast } from "sonner";
 import { Logo } from "@/components/brand/logo";
 import { useAuth } from "@/components/auth/auth-provider";
@@ -23,6 +23,7 @@ export function LoginForm() {
   const [phone, setPhone] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [consent, setConsent] = useState(false);
   const [error, setError] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -117,16 +118,34 @@ export function LoginForm() {
           </label>
           <label className="block text-[13px] font-medium text-heading">
             Password
-            <input
-              autoComplete={creatingAccount ? "new-password" : "current-password"}
-              className={inputClass}
-              minLength={creatingAccount ? 8 : undefined}
-              onChange={(event) => setPassword(event.target.value)}
-              required
-              type="password"
-              value={password}
-            />
+            <div className="relative">
+              <input
+                autoComplete={creatingAccount ? "new-password" : "current-password"}
+                className={`${inputClass} pr-11`}
+                minLength={creatingAccount ? 8 : undefined}
+                onChange={(event) => setPassword(event.target.value)}
+                required
+                type={showPassword ? "text" : "password"}
+                value={password}
+              />
+              <button
+                type="button"
+                aria-label={showPassword ? "Hide password" : "Show password"}
+                aria-pressed={showPassword}
+                onClick={() => setShowPassword((visible) => !visible)}
+                className="absolute inset-y-0 right-0 inline-flex w-11 items-center justify-center rounded-r-btn text-muted hover:text-heading focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
+              >
+                {showPassword ? <EyeOff size={18} aria-hidden="true" /> : <Eye size={18} aria-hidden="true" />}
+              </button>
+            </div>
           </label>
+          {!creatingAccount ? (
+            <div className="-mt-2 text-right">
+              <Link className="text-[13px] font-semibold text-primary hover:underline" href="/forgot-password">
+                Forgot password?
+              </Link>
+            </div>
+          ) : null}
           {creatingAccount ? (
             <label className="flex items-start gap-2 text-[13px] leading-relaxed text-body">
               <input

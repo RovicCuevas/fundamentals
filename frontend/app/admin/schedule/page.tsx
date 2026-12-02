@@ -11,6 +11,12 @@ import {
   updateAppointmentStatus,
   type Appointment,
 } from "@/lib/appointments";
+import {
+  countAppointmentStatuses,
+  filterAppointmentsByStatus,
+  getVisibleAppointmentStatusFilters,
+  type AppointmentStatusFilter,
+} from "@/lib/appointment-status-filter";
 
 function currentMonth() {
   const now = new Date();
@@ -23,16 +29,23 @@ function monthBounds(month: string) {
   return { from: `${month}-01`, to: `${month}-${String(endDay).padStart(2, "0")}` };
 }
 
-function appointmentStarted(appointment: Appointment) {
+
+function appointmentEnded(
+  appointment: Appointment,
+  currentTime: number
+) {
   return new Date(
-    `${appointment.date}T${appointment.startTime}:00+08:00`
-  ).getTime() <= Date.now();
+    `${appointment.date}T${appointment.endTime}:00+08:00`
+  ).getTime() <= currentTime;
 }
 
-function canCompleteAppointment(appointment: Appointment) {
+function canCompleteAppointment(
+  appointment: Appointment,
+  currentTime: number
+) {
   return (
     appointment.canCompleteEarly === true ||
-    appointmentStarted(appointment)
+    appointmentEnded(appointment, currentTime)
   );
 }
 
@@ -42,9 +55,19 @@ export default function AdminSchedulePage() {
   const [appointments, setAppointments] = useState<Appointment[]>([]);
   const [loadedMonth, setLoadedMonth] = useState<string | null>(null);
   const [updatingId, setUpdatingId] = useState<number | null>(null);
+  const [statusFilter, setStatusFilter] = useState<AppointmentStatusFilter>("all");
   const [refreshKey, setRefreshKey] = useState(0);
   const [error, setError] = useState("");
+  const [currentTime, setCurrentTime] = useState(() => Date.now());
   const loading = loadedMonth !== month;
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setCurrentTime(Date.now());
+    }, 1000);
+
+    return () => window.clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -104,6 +127,18 @@ export default function AdminSchedulePage() {
     () => appointments.filter((appointment) => appointment.date === selectedDate),
     [appointments, selectedDate],
   );
+  const statusCounts = useMemo(
+    () => countAppointmentStatuses(selectedAppointments),
+    [selectedAppointments],
+  );
+  const visibleAppointments = useMemo(
+    () => filterAppointmentsByStatus(selectedAppointments, statusFilter),
+    [selectedAppointments, statusFilter],
+  );
+  const statusFilterLabel = statusFilter === "no_show" ? "no-show" : statusFilter;
+  const appointmentSubtitle = statusFilter === "all"
+    ? `${visibleAppointments.length} appointment${visibleAppointments.length === 1 ? "" : "s"}`
+    : `${visibleAppointments.length} ${statusFilterLabel} appointment${visibleAppointments.length === 1 ? "" : "s"}`;
   const serviceLegend = useMemo(
     () => [...new Map(appointments.map((appointment) => [
       appointment.service.category,
@@ -114,10 +149,14 @@ export default function AdminSchedulePage() {
 
   async function setStatus(appointment: Appointment, status: "confirmed" | "declined" | "completed" | "no_show") {
     if (
-      (status === "completed" && !canCompleteAppointment(appointment)) ||
-      (status === "no_show" && !appointmentStarted(appointment))
+      (status === "completed" &&
+        !canCompleteAppointment(appointment, Date.now())) ||
+      (status === "no_show" &&
+        !appointmentEnded(appointment, Date.now()))
     ) {
-      setError("This appointment cannot be completed before its start time.");
+      setError(
+        "This appointment cannot be marked completed or no-show before its scheduled end time."
+      );
       return;
     }
     if ((status === "completed" || status === "no_show")
@@ -172,7 +211,7 @@ export default function AdminSchedulePage() {
                 {selectedDate ? formatAppointmentDate(selectedDate) : "Select a date"}
               </h2>
               <p className="mt-1 text-[12px] text-muted">
-                {selectedDate ? `${selectedAppointments.length} appointment${selectedAppointments.length === 1 ? "" : "s"}` : "Choose a calendar date to review bookings."}
+                {selectedDate ? appointmentSubtitle : "Choose a calendar date to review bookings."}
               </p>
             </div>
             <button
@@ -187,12 +226,46 @@ export default function AdminSchedulePage() {
               {loading ? "Refreshing…" : "Refresh"}
             </button>
           </div>
+          {selectedDate ? (
+            <div className="mt-4 overflow-x-auto pb-1">
+              <div role="group" aria-label="Filter appointments by status" className="flex min-w-max gap-2 sm:min-w-0 sm:flex-wrap">
+                {getVisibleAppointmentStatusFilters(statusCounts).map(({ value, label }) => (
+                    <button
+                      key={value}
+                      type="button"
+                      aria-pressed={statusFilter === value}
+                      onClick={() => setStatusFilter(value)}
+                      className={`shrink-0 rounded-btn border px-3 py-1.5 text-[11px] font-semibold ${
+                        statusFilter === value
+                          ? "border-primary bg-primary text-white hover:bg-primary/90"
+                          : "border-border bg-white text-slate hover:bg-page"
+                      }`}
+                    >
+                      {label} ({statusCounts[value]})
+                    </button>
+                  ))}
+              </div>
+            </div>
+          ) : null}
           {loading ? <p className="mt-6 text-[13px] text-muted">Loading appointments…</p> : null}
-          {!loading && selectedDate && selectedAppointments.length === 0 ? (
-            <p className="mt-6 rounded-lg bg-page p-4 text-[13px] text-muted">No appointments scheduled for this date.</p>
+          {!loading && selectedDate && visibleAppointments.length === 0 ? (
+            statusFilter === "all" ? (
+              <p className="mt-6 rounded-lg bg-page p-4 text-[13px] text-muted">No appointments scheduled for this date.</p>
+            ) : (
+              <div className="mt-6 flex flex-wrap items-center justify-between gap-3 rounded-lg bg-page p-4">
+                <p className="text-[13px] text-muted">No {statusFilterLabel} appointments on this day.</p>
+                <button
+                  type="button"
+                  onClick={() => setStatusFilter("all")}
+                  className="rounded-btn border border-border bg-white px-3 py-2 text-[12px] font-semibold text-slate hover:bg-page"
+                >
+                  Show all
+                </button>
+              </div>
+            )
           ) : null}
           <div className="mt-4 space-y-3">
-            {!loading && selectedAppointments.map((appointment) => (
+            {!loading && visibleAppointments.map((appointment) => (
               <article
                 key={appointment.id}
                 className={`rounded-lg border border-border border-l-4 p-4 ${
@@ -242,31 +315,53 @@ export default function AdminSchedulePage() {
                     </button>
                   </div>
                 ) : null}
+
                 {appointment.status === "confirmed" ? (
                   <div className="mt-3 flex flex-wrap items-center gap-2">
-                    {appointment.needsAttention ? (
+
+                    {appointmentEnded(appointment, currentTime) ? (
                       <span className="rounded-pill bg-amber-100 px-2.5 py-1 text-[11px] font-semibold text-amber-800">
                         Past appointment awaiting outcome
                       </span>
                     ) : null}
-                    <button
-                      type="button"
-                      disabled={updatingId === appointment.id || !canCompleteAppointment(appointment)}
-                      onClick={() => void setStatus(appointment, "completed")}
-                      className="rounded-btn bg-primary px-3 py-2 text-[12px] font-semibold text-white hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      {updatingId === appointment.id ? "Updating…" : "Mark completed"}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={updatingId === appointment.id || !appointmentStarted(appointment)}
-                      onClick={() => void setStatus(appointment, "no_show")}
-                      className="rounded-btn border border-red-200 px-3 py-2 text-[12px] font-semibold text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      Mark no-show
-                    </button>
+
+
+                    {canCompleteAppointment(appointment, currentTime) ? (
+                      <button
+                        type="button"
+                        disabled={updatingId === appointment.id}
+                        onClick={() => void setStatus(appointment, "completed")}
+                        className="rounded-btn bg-primary px-3 py-2 text-[12px] font-semibold text-white hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        {updatingId === appointment.id
+                          ? "Updating…"
+                          : "Mark completed"}
+                      </button>
+                    ) : null}
+
+                    {canCompleteAppointment(appointment, currentTime) ? (
+                      <button
+                        type="button"
+                        disabled={
+                          updatingId === appointment.id ||
+                          !appointmentEnded(appointment, currentTime)
+                        }
+                        onClick={() => void setStatus(appointment, "no_show")}
+                        className="rounded-btn border border-red-200 px-3 py-2 text-[12px] font-semibold text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        Mark no-show
+                      </button>
+                    ) : null}
+
+                    {!canCompleteAppointment(appointment, currentTime) ? (
+                      <p className="text-[11px] text-muted">
+                        Outcome actions will be available after the scheduled end time.
+                      </p>
+                    ) : null}
+
                   </div>
                 ) : null}
+
               </article>
             ))}
           </div>

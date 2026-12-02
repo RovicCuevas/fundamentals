@@ -1,7 +1,20 @@
 import { Reply, requireRole } from "../lib/router.js";
-import { addDays, ageFrom, clinicNow, weekdayOf } from "../lib/time.js";
+import { addDays, ageFrom, clinicNow } from "../lib/time.js";
 import { conflict, invalid, notFound } from "../lib/errors.js";
 import { parseQuery } from "../lib/validate.js";
+import { tx } from "../db.js";
+import { parsePatientIds, recordPatientAudit } from "./patients.js";
+import {
+  buildDemandForecast,
+  DEMAND_FORECAST_LOW_DATA_THRESHOLD,
+} from "../services/demand-forecast.js";
+import {
+  getCancelledRevenueAppointments,
+  getDiagnosticAnalytics,
+  getRevenueAppointments,
+  summarizeAppointmentFinances,
+  summarizeOnlineBookingAudit,
+} from "../services/admin-analytics.js";
 
 // CSV hardening: quote everything and neutralise spreadsheet formulas (=, +, -, @)
 function csvCell(v) {
@@ -16,142 +29,299 @@ export default function register(router) {
     const q = parseQuery(ctx.query, {
       from: { type: "date", default: addDays(today, -29) },
       to: { type: "date", default: today },
+      forecastDays: { type: "enum", values: ["7", "14", "30"], default: "30" },
+      dentistId: { type: "int", min: 1 },
+      revenueMonth: { type: "string", min: 7, max: 7, default: today.slice(0, 7) },
+      revenueStatus: { type: "enum", values: ["all", "confirmed", "completed"], default: "all" },
     });
     if (q.from > q.to) throw invalid("from must be on or before to", { from: "Invalid range" });
+    if (!/^(?:1\d{3}|[2-9]\d{3})-(0[1-9]|1[0-2])$/.test(q.revenueMonth)) {
+      throw invalid("revenueMonth must be YYYY-MM", { revenueMonth: "Invalid month" });
+    }
     const { db } = ctx;
-    const range = [q.from, q.to];
-    const appointments = db.prepare(
-      `SELECT a.id, a.patient_id, a.service_id, a.date, a.start_time, a.status, a.source,
-              p.full_name AS patient_name, p.birth_date, p.sex,
-              s.name AS service_name, s.category AS service_category, s.price_php,
-              pay.status AS payment_status, pay.amount_centavos, cp.amount_centavos AS counter_paid_centavos
-       FROM appointments a
-       JOIN patients p ON p.id = a.patient_id
-       JOIN services s ON s.id = a.service_id
-       LEFT JOIN appointment_payments pay ON pay.appointment_id = a.id
-       LEFT JOIN appointment_counter_payments cp ON cp.appointment_id = a.id
-       WHERE a.date BETWEEN ? AND ? AND p.is_demo = 0`,
-    ).all(...range);
+    const dentistId = q.dentistId ?? null;
+    const revenueYear = Number(q.revenueMonth.slice(0, 4));
+    const revenueMonthNumber = Number(q.revenueMonth.slice(5, 7));
+    const monthStart = `${q.revenueMonth}-01`;
+    const monthEnd = `${q.revenueMonth}-${String(
+      new Date(Date.UTC(revenueYear, revenueMonthNumber, 0)).getUTCDate(),
+    ).padStart(2, "0")}`;
+    const previousMonthEnd = addDays(monthStart, -1);
+    const previousMonthStart = `${previousMonthEnd.slice(0, 7)}-01`;
+    const diagnosticAnalytics = getDiagnosticAnalytics(db, q.from, q.to);
+    const monthRows = getRevenueAppointments(db, monthStart, monthEnd, q.revenueStatus);
+    const previousMonthRows = getRevenueAppointments(db, previousMonthStart, previousMonthEnd, q.revenueStatus);
+    const cancelledMonthRows = getCancelledRevenueAppointments(db, monthStart, monthEnd);
+    const monthFinances = summarizeAppointmentFinances(monthRows);
+    const previousMonthFinances = summarizeAppointmentFinances(previousMonthRows);
 
-    const byService = new Map();
-    for (const appt of appointments) {
-      const item = byService.get(appt.service_id) ?? {
-        serviceId: appt.service_id, name: appt.service_name, category: appt.service_category,
-        bookings: 0, completed: 0, cancelled: 0, revenuePhp: 0,
-      };
-      item.bookings += 1;
-      if (appt.status === "completed") {
-        item.completed += 1;
-        item.revenuePhp += appt.price_php;
-      }
-      if (appt.status === "cancelled") item.cancelled += 1;
-      byService.set(appt.service_id, item);
-    }
-    const servicePerformance = [...byService.values()].sort((a, b) => b.revenuePhp - a.revenuePhp || b.bookings - a.bookings);
+    const online = monthRows.filter(
+      (appt) => appt.source === "online_portal"
+    );
 
-    const cancellationSlots = Array.from({ length: 9 }, (_, index) => {
-      const hour = index + 8;
-      const slotAppts = appointments.filter((appt) => Number(appt.start_time.slice(0, 2)) === hour);
-      const cancelled = slotAppts.filter((appt) => appt.status === "cancelled").length;
-      return { time: `${String(hour).padStart(2, "0")}:00`, total: slotAppts.length, cancelled,
-        cancellationRatePct: slotAppts.length ? Math.round(cancelled / slotAppts.length * 1000) / 10 : 0 };
-    });
+    const onlineAudit = summarizeOnlineBookingAudit([...monthRows, ...cancelledMonthRows]);
+    const eligibleOnline = online.filter(
+      (appt) =>
+        appt.status === "confirmed" || appt.status === "completed"
+    );
+    const finances = monthFinances;
 
-    const demographics = new Map();
-    for (const appt of appointments) {
-      let ageBand = "Unknown age";
-      const age = ageFrom(appt.birth_date, today);
-      if (age !== null) ageBand = age < 18 ? "Under 18" : age < 30 ? "18–29" : age < 45 ? "30–44" : age < 60 ? "45–59" : "60+";
-      const sex = appt.sex ?? "Not specified";
-      const key = `${appt.service_category}|${ageBand}|${sex}`;
-      const row = demographics.get(key) ?? { category: appt.service_category, ageBand, sex, appointments: 0 };
-      row.appointments += 1;
-      demographics.set(key, row);
-    }
+    const completedCounterPayments = monthRows.filter(
+      (appt) => appt.status === "completed" && appt.date <= today
+    );
 
-    const online = appointments.filter((appt) => appt.source === "online_portal");
-    const depositsReceivedPhp = online.reduce((sum, appt) =>
-      sum + (appt.payment_status === "paid" ? (appt.amount_centavos ?? 0) / 100 : 0), 0);
-    const onlineValuePhp = online.reduce((sum, appt) => sum + appt.price_php, 0);
-    const counterBalanceExpectedPhp = appointments.reduce((sum, appt) =>
-      sum + Math.max(0, appt.price_php - (appt.source === "online_portal"
-        ? appt.payment_status === "paid" ? (appt.amount_centavos ?? 0) / 100 : appt.price_php / 2
-        : 0)), 0);
-    const completedCounterPayments = appointments.filter((appt) => appt.status === "completed");
-    const counterBalanceSettledCentavos = completedCounterPayments.reduce((sum, appt) => sum + (appt.counter_paid_centavos ?? 0), 0);
-    const counterPayments = completedCounterPayments.map((appt) => {
-      const deposit = appt.source === "online_portal" && appt.payment_status === "paid" ? (appt.amount_centavos ?? 0) : 0;
-      const amountDueCentavos = Math.max(0, appt.price_php * 100 - deposit - (appt.counter_paid_centavos ?? 0));
-      return {
-        appointmentId: appt.id,
-        patientName: appt.patient_name,
-        date: appt.date,
-        service: appt.service_name,
-        amountDuePhp: amountDueCentavos / 100,
-        settledPhp: (appt.counter_paid_centavos ?? 0) / 100,
-        status: appt.counter_paid_centavos ? "settled" : "unrecorded",
-      };
-    }).filter((item) => item.status === "unrecorded").slice(0, 20);
+    const counterPayments = completedCounterPayments
+      .map((appt) => {
+        const deposit =
+          appt.source === "online_portal" &&
+          appt.payment_status === "paid"
+            ? Number(appt.amount_centavos ?? 0)
+            : 0;
+
+        const clinicPaid = Number(
+          appt.counter_paid_centavos ?? 0
+        );
+
+        const amountDueCentavos = Math.max(
+          0,
+          appt.price_php * 100 - deposit - clinicPaid
+        );
+
+        return {
+          appointmentId: appt.id,
+          patientName: appt.patient_name,
+          date: appt.date,
+          service: appt.service_name,
+          source: appt.source,
+          amountDuePhp: amountDueCentavos / 100,
+          settledPhp: clinicPaid / 100,
+          canSettle:
+            appt.source !== "online_portal" ||
+            appt.payment_status === "paid",
+          status:
+            amountDueCentavos === 0
+              ? "settled"
+              : "unrecorded",
+        };
+      })
+      .filter((item) => item.status === "unrecorded")
+      .slice(0, 20);
+
     const paymentAudit = {
-      onlineBookings: online.length,
-      onlineDepositsPaid: online.filter((appt) => appt.payment_status === "paid").length,
-      onlineDepositsPending: online.filter((appt) => appt.payment_status !== "paid").length,
-      onlineDepositExpectedPhp: online.reduce((sum, appt) => sum + appt.price_php / 2, 0),
-      depositsReceivedPhp: Math.round(depositsReceivedPhp * 100) / 100,
-      onlineBookingValuePhp: onlineValuePhp,
-      clinicBalanceExpectedPhp: counterBalanceExpectedPhp,
-      counterBalanceSettledPhp: counterBalanceSettledCentavos / 100,
-      counterBalanceUnrecordedPhp: completedCounterPayments.reduce((sum, appt) => {
-        if (appt.counter_paid_centavos) return sum;
-        const deposit = appt.source === "online_portal" && appt.payment_status === "paid" ? (appt.amount_centavos ?? 0) : 0;
-        return sum + Math.max(0, appt.price_php * 100 - deposit) / 100;
-      }, 0),
+      revenueMonth: q.revenueMonth,
+      revenueStatus: q.revenueStatus,
+      totalBookings: finances.bookings,
+
+      totalBookingValuePhp:
+        finances.bookingValueCentavos / 100,
+
+      onlineBookings: onlineAudit.onlineBookings,
+
+      eligibleOnlineBookings: eligibleOnline.length,
+
+      walkInBookings: monthRows.filter(
+        (appt) =>
+          appt.source === "walk_in" &&
+          ["confirmed", "completed"].includes(appt.status)
+      ).length,
+
+      messengerBookings: monthRows.filter(
+        (appt) =>
+          appt.source === "messenger" &&
+          ["confirmed", "completed"].includes(appt.status)
+      ).length,
+
+      onlineDepositsPaid: onlineAudit.onlineDepositsPaid,
+
+      onlineDepositsPending: online.filter(
+        (appt) => appt.status === "pending" && appt.payment_status === "pending"
+      ).length,
+
+      onlineDepositsRefunded: online.filter(
+        (appt) => appt.status !== "cancelled" && appt.payment_status === "refunded"
+      ).length,
+
+      onlineDepositsExpired: online.filter(
+        (appt) => appt.status !== "cancelled" && appt.payment_status === "expired"
+      ).length,
+
+      onlineDepositsFailed: online.filter(
+        (appt) => appt.status !== "cancelled" && appt.payment_status === "failed"
+      ).length,
+
+      onlineDepositsNoRecord: online.filter(
+        (appt) => appt.status !== "cancelled" && !appt.payment_status
+      ).length,
+
+      onlineDepositExpectedPhp:
+        onlineAudit.onlineDepositExpectedCentavos / 100,
+
+      depositsReceivedPhp:
+        onlineAudit.depositsReceivedCentavos / 100,
+
+      onlineBookingValuePhp:
+        onlineAudit.onlineBookingValueCentavos / 100,
+
+      clinicBalanceExpectedPhp:
+        onlineAudit.clinicBalanceExpectedCentavos / 100,
+
+      counterBalanceSettledPhp:
+        finances.clinicCollectedCentavos / 100,
+
+      counterBalanceUnrecordedPhp:
+        finances.unrecordedCentavos / 100,
+
+      remainingBalancePhp:
+        finances.remainingCentavos / 100,
+
+      totalCollectedPhp:
+        (finances.depositsReceivedCentavos +
+          finances.clinicCollectedCentavos) / 100,
+
       counterSettlementsTracked: true,
       counterPayments,
+      onlineBookingValueCentavos: onlineAudit.onlineBookingValueCentavos,
+      onlineBookingsIncludingCancelled: onlineAudit.onlineBookingsIncludingCancelled,
+      cancelledOnlineBookings: onlineAudit.cancelledOnlineBookings,
+      onlineDepositExpectedCentavos: onlineAudit.onlineDepositExpectedCentavos,
+      depositsReceivedCentavos: onlineAudit.depositsReceivedCentavos,
+      depositNotRecordedCentavos: onlineAudit.depositNotRecordedCentavos,
+      depositNotRecordedCount: onlineAudit.depositNotRecordedCount,
+      onlineDepositsOther: onlineAudit.onlineDepositsOther,
+      onlineDepositsPendingForChart: onlineAudit.onlineDepositsPending,
+      onlineDepositsNoStatus: onlineAudit.onlineDepositsNoStatus,
+      clinicBalanceExpectedCentavos: onlineAudit.clinicBalanceExpectedCentavos,
+      completedClinicBalanceExpectedCentavos: onlineAudit.completedClinicBalanceExpectedCentavos,
+      completedOnlineVisits: onlineAudit.completedOnlineVisits,
+      counterBalanceRecordedCentavos: onlineAudit.counterBalanceRecordedCentavos,
+      counterBalanceRecordedCount: onlineAudit.counterBalanceRecordedCount,
+      upcomingBalanceCentavos: onlineAudit.upcomingBalanceCentavos,
+      upcomingBalanceCount: onlineAudit.upcomingBalanceCount,
+      completedUnrecordedCentavos: onlineAudit.completedUnrecordedCentavos,
+      completedUnrecordedCount: onlineAudit.completedUnrecordedCount,
+      cancelledPaidDepositBookings: onlineAudit.cancelledPaidDepositBookings,
+      cancelledPaidDepositsCentavos: onlineAudit.cancelledPaidDepositsCentavos,
+      reconciliationMismatch: onlineAudit.reconciliationMismatch,
+      reconciliationDifferenceCentavos: onlineAudit.reconciliationDifferenceCentavos,
     };
 
-    const priorStart = addDays(today, -60);
-    const recentStart = addDays(today, -30);
-    const priorCount = db.prepare(
-      "SELECT COUNT(*) AS n FROM appointments a JOIN patients p ON p.id = a.patient_id WHERE a.date >= ? AND a.date < ? AND p.is_demo = 0",
-    ).get(priorStart, recentStart).n;
-    const recentCount = db.prepare(
-      "SELECT COUNT(*) AS n FROM appointments a JOIN patients p ON p.id = a.patient_id WHERE a.date >= ? AND a.date < ? AND p.is_demo = 0",
-    ).get(recentStart, today).n;
-    const trendFactor = priorCount ? Math.max(0.65, Math.min(1.5, recentCount / priorCount)) : 1;
-    const weekdayCounts = db.prepare(
-      `SELECT CAST(strftime('%w', a.date) AS INTEGER) AS weekday, COUNT(*) AS n
-       FROM appointments a JOIN patients p ON p.id = a.patient_id
-       WHERE a.date >= ? AND a.date < ? AND p.is_demo = 0 GROUP BY weekday`,
-    ).all(addDays(today, -56), today);
-    const weekdayAverage = new Map(weekdayCounts.map((row) => [row.weekday, row.n / 8]));
-    const demandForecast = Array.from({ length: 30 }, (_, index) => {
-      const date = addDays(today, index + 1);
-      return { date, predictedBookings: Math.round((weekdayAverage.get(weekdayOf(date)) ?? 0) * trendFactor * 10) / 10 };
-    });
-    const predictedTotal = demandForecast.reduce((sum, day) => sum + day.predictedBookings, 0);
-    const baselineTotal = demandForecast.reduce((sum, day) => sum + (weekdayAverage.get(weekdayOf(day.date)) ?? 0), 0);
-    const demandChangePct = baselineTotal ? Math.round((predictedTotal / baselineTotal - 1) * 100) : 0;
+    const dentists = db.prepare(
+      `SELECT d.id, u.full_name AS name
+       FROM dentists d
+       JOIN users u ON u.id = d.user_id
+      WHERE d.active = 1
+       ORDER BY u.full_name, d.id`,
+    ).all();
+    if (dentistId !== null && !dentists.some((dentist) => dentist.id === dentistId)) {
+      throw notFound("Dentist");
+    }
+    const historyQuery = dentistId === null
+      ? db.prepare(
+        `SELECT a.date, a.status
+         FROM appointments a JOIN patients p ON p.id = a.patient_id
+         JOIN dentists d ON d.id = a.dentist_id
+        JOIN users u ON u.id = d.user_id
+        WHERE a.date >= ? AND a.date < ? AND p.is_demo = 0
+          AND d.active = 1`,
+      )
+      : db.prepare(
+        `SELECT a.date, a.status
+         FROM appointments a JOIN patients p ON p.id = a.patient_id
+         JOIN dentists d ON d.id = a.dentist_id
+        JOIN users u ON u.id = d.user_id
+        WHERE a.date >= ? AND a.date < ? AND p.is_demo = 0
+          AND d.active = 1 AND a.dentist_id = ?`,
+      );
+    const historyAppointments = dentistId === null
+      ? historyQuery.all(addDays(today, -60), today)
+      : historyQuery.all(addDays(today, -60), today, dentistId);
+    const scheduleRows = db.prepare(
+      `SELECT DISTINCT ds.dentist_id, ds.weekday
+       FROM dentist_schedules ds
+       JOIN dentists d ON d.id = ds.dentist_id
+      JOIN users u ON u.id = d.user_id
+      WHERE d.active = 1`,
+    ).all();
+    const openWeekdays = scheduleRows
+      .filter((row) => dentistId === null || Number(row.dentist_id) === dentistId)
+      .map((row) => Number(row.weekday));
+    const demandForecast = {
+      ...buildDemandForecast(
+        today,
+        historyAppointments,
+        openWeekdays,
+        DEMAND_FORECAST_LOW_DATA_THRESHOLD,
+        Number(q.forecastDays),
+      ),
+      forecastDays: Number(q.forecastDays),
+      dentistId,
+      dentists,
+    };
 
-    const monthStart = `${today.slice(0, 7)}-01`;
-    const monthEnd = `${today.slice(0, 7)}-${String(new Date(Date.UTC(Number(today.slice(0, 4)), Number(today.slice(5, 7)), 0)).getUTCDate()).padStart(2, "0")}`;
-    const monthRows = db.prepare(
-      `SELECT a.status, s.price_php, a.source, pay.status AS payment_status, pay.amount_centavos
-       FROM appointments a JOIN services s ON s.id = a.service_id JOIN patients p ON p.id = a.patient_id
-       LEFT JOIN appointment_payments pay ON pay.appointment_id = a.id
-       WHERE a.date BETWEEN ? AND ? AND a.status IN ('confirmed','completed')
-         AND p.is_demo = 0
-         AND (a.source != 'online_portal' OR pay.status = 'paid')`,
-    ).all(monthStart, monthEnd);
+    const revenueChangeCentavos =
+      monthFinances.bookingValueCentavos -
+      previousMonthFinances.bookingValueCentavos;
+
+    const revenueChangePct =
+      previousMonthFinances.bookingValueCentavos > 0
+        ? Math.round(
+            (revenueChangeCentavos /
+              previousMonthFinances.bookingValueCentavos) *
+              1000
+          ) / 10
+        : null;
+
     const revenueProjection = {
-      month: today.slice(0, 7),
-      confirmedBookings: monthRows.length,
-      projectedRevenuePhp: monthRows.reduce((sum, row) => sum + row.price_php, 0),
-      confirmedDepositsPhp: monthRows.reduce((sum, row) => sum + (row.payment_status === "paid" ? (row.amount_centavos ?? 0) / 100 : 0), 0),
-      clinicBalanceExpectedPhp: monthRows.reduce((sum, row) =>
-        sum + Math.max(0, row.price_php - (row.source === "online_portal"
-          ? row.payment_status === "paid" ? (row.amount_centavos ?? 0) / 100 : row.price_php / 2
-          : 0)), 0),
+      month: q.revenueMonth,
+      status: q.revenueStatus,
+
+      from: monthStart,
+      to: monthEnd,
+
+      confirmedBookings: monthFinances.bookings,
+      projectedRevenueCentavos: monthFinances.bookingValueCentavos,
+
+      projectedRevenuePhp:
+        monthFinances.bookingValueCentavos / 100,
+
+      confirmedDepositsCentavos: onlineAudit.depositsReceivedCentavos,
+      confirmedDepositsPhp:
+        onlineAudit.depositsReceivedCentavos / 100,
+
+      clinicBalanceExpectedCentavos:
+        monthFinances.bookingValueCentavos - onlineAudit.depositsReceivedCentavos,
+      clinicBalanceExpectedPhp:
+        (monthFinances.bookingValueCentavos -
+          onlineAudit.depositsReceivedCentavos) / 100,
+
+      clinicCollectedPhp:
+        monthFinances.clinicCollectedCentavos / 100,
+
+      remainingBalancePhp:
+        monthFinances.remainingCentavos / 100,
+
+      totalCollectedPhp:
+        (monthFinances.depositsReceivedCentavos +
+          monthFinances.clinicCollectedCentavos) / 100,
+
+      previousMonth: previousMonthStart.slice(0, 7),
+      previousMonthRevenueCentavos: previousMonthFinances.bookingValueCentavos,
+
+      previousMonthRevenuePhp:
+        previousMonthFinances.bookingValueCentavos / 100,
+
+      revenueChangeCentavos: revenueChangeCentavos,
+      revenueChangePhp:
+        revenueChangeCentavos / 100,
+
+      revenueChangePct,
+
+      revenueTrend:
+        revenueChangeCentavos > 0
+          ? "higher"
+          : revenueChangeCentavos < 0
+            ? "lower"
+            : "unchanged",
     };
 
     const upcoming = db.prepare(
@@ -195,18 +365,9 @@ export default function register(router) {
 
     return {
       range: { from: q.from, to: q.to },
-      kpis: {
-        appointments: appointments.length,
-        completedRevenuePhp: appointments.filter((appt) => appt.status === "completed").reduce((sum, appt) => sum + appt.price_php, 0),
-        cancellationRatePct: appointments.length
-          ? Math.round(appointments.filter((appt) => appt.status === "cancelled").length / appointments.length * 1000) / 10 : 0,
-        noShowRiskCount: noShowRisk.filter((appt) => appt.level === "high").length,
-      },
-      servicePerformance,
-      cancellationSlots,
-      demographics: [...demographics.values()].sort((a, b) => b.appointments - a.appointments),
+      ...diagnosticAnalytics,
       paymentAudit,
-      demandForecast: { days: demandForecast, predictedTotal: Math.round(predictedTotal * 10) / 10, changePct: demandChangePct },
+      demandForecast,
       revenueProjection,
       noShowRisk,
       supplyForecast,
@@ -215,12 +376,15 @@ export default function register(router) {
 
   router.post("/api/admin/appointments/:id/settlement", requireRole("admin"), (ctx) => {
     const appointment = ctx.db.prepare(
-      `SELECT a.id, a.status, a.source, s.price_php, pay.status AS payment_status, pay.amount_centavos
+      `SELECT a.id, a.date, a.status, a.source, s.price_php, pay.status AS payment_status, pay.amount_centavos
        FROM appointments a JOIN services s ON s.id = a.service_id
        LEFT JOIN appointment_payments pay ON pay.appointment_id = a.id
        WHERE a.id = ?`,
     ).get(ctx.params.id);
     if (!appointment) throw notFound("Appointment");
+    if (appointment.date > clinicNow(ctx.config).date) {
+      throw conflict("appointment_in_future", "Clinic balances can only be settled after the appointment date.");
+    }
     if (appointment.status !== "completed") {
       throw conflict("appointment_not_completed", "Clinic balances can only be settled for completed appointments.");
     }
@@ -323,6 +487,63 @@ export default function register(router) {
     return new Reply(200, csv, {
       "Content-Type": "text/csv; charset=utf-8",
       "Content-Disposition": `attachment; filename="smartcare-ledger-${date}.csv"`,
+    });
+  });
+
+  router.post("/api/admin/patients/export.csv", requireRole("admin"), (ctx) => {
+    const patientIds = parsePatientIds(ctx.body);
+    const now = clinicNow(ctx.config);
+    const placeholders = patientIds.map(() => "?").join(",");
+    const rows = ctx.db.prepare(
+      `SELECT p.id, p.code, p.full_name, p.sex, p.birth_date, p.phone,
+              COALESCE(NULLIF(p.email, ''), u.email) AS email,
+              CASE WHEN u.id IS NULL OR u.active = 1 THEN 'active' ELSE 'inactive' END AS status,
+              (SELECT a.date FROM appointments a
+               WHERE a.patient_id = p.id AND a.status = 'completed'
+               ORDER BY a.date DESC, a.start_time DESC, a.id DESC LIMIT 1) AS last_visit,
+              (SELECT s.name FROM appointments a JOIN services s ON s.id = a.service_id
+               WHERE a.patient_id = p.id AND a.status = 'completed'
+               ORDER BY a.date DESC, a.start_time DESC, a.id DESC LIMIT 1) AS last_service,
+              (SELECT a.date FROM appointments a
+               WHERE a.patient_id = p.id AND a.status IN ('pending', 'confirmed')
+                 AND (a.date > ? OR (a.date = ? AND a.start_time >= ?))
+               ORDER BY a.date ASC, a.start_time ASC, a.id ASC LIMIT 1) AS next_appointment_date,
+              (SELECT a.start_time FROM appointments a
+               WHERE a.patient_id = p.id AND a.status IN ('pending', 'confirmed')
+                 AND (a.date > ? OR (a.date = ? AND a.start_time >= ?))
+               ORDER BY a.date ASC, a.start_time ASC, a.id ASC LIMIT 1) AS next_appointment_time
+       FROM patients p LEFT JOIN users u ON u.id = p.user_id
+       WHERE p.is_demo = 0 AND p.archived = 0 AND p.id IN (${placeholders})
+       ORDER BY p.full_name COLLATE NOCASE`,
+    ).all(now.date, now.date, now.time, now.date, now.date, now.time, ...patientIds);
+    if (rows.length !== patientIds.length) throw notFound("Patient");
+
+    const lines = [[
+      "Patient ID", "Patient Name", "Gender", "Age", "Contact", "Email",
+      "Last Visit", "Last Service", "Next Appointment Date", "Next Appointment Time", "Status",
+    ]];
+    for (const patient of rows) {
+      lines.push([
+        patient.code,
+        patient.full_name,
+        patient.sex,
+        ageFrom(patient.birth_date, now.date),
+        patient.phone,
+        patient.email,
+        patient.last_visit,
+        patient.last_service,
+        patient.next_appointment_date,
+        patient.next_appointment_time,
+        patient.status,
+      ]);
+    }
+    const csv = `\uFEFF${lines.map((line) => line.map(csvCell).join(",")).join("\r\n")}\r\n`;
+    tx(ctx.db, () => {
+      for (const patient of rows) recordPatientAudit(ctx.db, ctx.user.id, "export", patient.id);
+    });
+    return new Reply(200, csv, {
+      "Content-Type": "text/csv; charset=utf-8",
+      "Content-Disposition": 'attachment; filename="smartcare-patients-selected.csv"',
     });
   });
 }

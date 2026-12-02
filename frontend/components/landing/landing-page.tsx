@@ -145,7 +145,7 @@ export function LandingPage() {
       <section className="motion-content-in bg-page py-10 sm:py-14 [animation-delay:120ms]">
         <div className="mx-auto max-w-[1000px] px-5 sm:px-8">
           <div className="rounded-[20px] bg-[#0f172a] px-6 py-12 text-center text-white shadow-raised sm:px-16 sm:py-14">
-            <h2 className="font-heading text-[28px] font-bold leading-tight sm:text-[34px]">
+            <h2 className="font-heading text-[28px] font-bold leading-tight !text-white sm:text-[34px]">
               Ready for a seamless dental visit?
             </h2>
             <p className="mx-auto mt-4 max-w-[640px] text-[15px] leading-relaxed text-white/80">
@@ -218,14 +218,14 @@ export function LandingPage() {
         <div className="mx-auto grid max-w-[1200px] gap-10 px-5 py-12 sm:px-8 lg:grid-cols-[1.2fr_1fr_1fr]">
           <div>
             <Logo subtitle="" markClassName="h-10 w-10 bg-[#1e293b] text-[#5eead4]" />
-            <p className="-mt-1 mb-3 font-heading text-[16px] font-semibold text-white">SmartCare Dental</p>
+            <p className="-mt-1 mb-3 font-heading text-[16px] font-semibold !text-white">SmartCare Dental</p>
             <p className="max-w-[360px] text-[13px] leading-relaxed text-slate-300">
               Providing ethical, advanced, and affordable oral healthcare. Championing UN SDG 3 (Good Health and
               Well-being) through transparent pricing and sterile clinical precision.
             </p>
           </div>
           <div>
-            <h3 className="font-heading text-[16px] font-semibold text-white">Operating Hours</h3>
+            <h3 className="font-heading text-[16px] font-semibold !text-white">Operating Hours</h3>
             <dl className="mt-3 space-y-2 text-[13px]">
               <div className="flex justify-between gap-6">
                 <dt className="text-slate-300">Monday to Friday</dt>
@@ -243,7 +243,7 @@ export function LandingPage() {
             <p className="mt-3 text-[13px] text-slate-400">Pre-booked visits and scheduled consultations.</p>
           </div>
           <div>
-            <h3 className="font-heading text-[16px] font-semibold text-white">Contact & Location</h3>
+            <h3 className="font-heading text-[16px] font-semibold !text-white">Contact & Location</h3>
             <ul className="mt-3 space-y-2.5 text-[13px] text-slate-300">
               <li className="flex gap-2">
                 <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-[#5eead4]" />

@@ -45,11 +45,13 @@ export function markOverdueAppointmentsNeedsAttention({ db, hub, config }) {
   return rows.length;
 }
 
-export function expireUnpaidPendingAppointments({ db, hub, config }) {
+export function expireUnpaidPendingAppointments({ db, hub, notifier, config }) {
   const candidates = db.prepare(
     `SELECT a.id, a.reference, a.patient_id, a.dentist_id, a.date, a.start_time, a.created_at,
+            p.user_id AS patient_user_id,
             pay.status AS payment_status
      FROM appointments a
+     JOIN patients p ON p.id = a.patient_id
      LEFT JOIN appointment_payments pay ON pay.appointment_id = a.id
      WHERE a.status = 'pending'
        AND (pay.status IS NULL OR pay.status NOT IN ('paid', 'expired'))`,
@@ -61,6 +63,7 @@ export function expireUnpaidPendingAppointments({ db, hub, config }) {
   });
 
   if (!expired.length) return 0;
+  const cancelled = [];
   tx(db, () => {
     for (const appointment of expired) {
       const changed = db.prepare(
@@ -69,28 +72,43 @@ export function expireUnpaidPendingAppointments({ db, hub, config }) {
          WHERE id = ? AND status = 'pending'`,
       ).run(appointment.id);
       if (!changed.changes) continue;
+      cancelled.push(appointment);
       db.prepare(
         `UPDATE appointment_payments
          SET status = 'expired', updated_at = datetime('now')
          WHERE appointment_id = ? AND status NOT IN ('paid', 'expired')`,
       ).run(appointment.id);
-      const payload = {
-        id: appointment.id,
-        reference: appointment.reference,
-        status: "cancelled",
-        statusReason: "payment_timeout",
-        date: appointment.date,
-        startTime: appointment.start_time,
-      };
-      const patientUserId = db.prepare("SELECT user_id FROM patients WHERE id = ?").get(appointment.patient_id)?.user_id;
-      const dentistUserId = db.prepare("SELECT user_id FROM dentists WHERE id = ?").get(appointment.dentist_id)?.user_id;
-      if (patientUserId) hub.toUser(patientUserId, "appointment.updated", payload);
-      if (dentistUserId) hub.toUser(dentistUserId, "appointment.updated", payload);
-      hub.toRoles(["clerk", "admin"], "appointment.updated", payload);
     }
-
   });
-  return expired.length;
+  for (const appointment of cancelled) {
+    const payload = {
+      id: appointment.id,
+      reference: appointment.reference,
+      status: "cancelled",
+      statusReason: "payment_timeout",
+      date: appointment.date,
+      startTime: appointment.start_time,
+    };
+    const dentistUserId = db.prepare("SELECT user_id FROM dentists WHERE id = ?").get(appointment.dentist_id)?.user_id;
+    if (appointment.patient_user_id) {
+      hub.toUser(appointment.patient_user_id, "appointment.updated", payload);
+      void notifier.send({
+        userId: appointment.patient_user_id,
+        appointmentId: appointment.id,
+        template: "appointment_cancelled",
+        data: appointment,
+        dedupeKey: `appointment:${appointment.id}:cancelled:payment-timeout`,
+      }).catch((error) => {
+        console.error("Could not send payment-timeout cancellation notification", {
+          appointmentId: appointment.id,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }
+    if (dentistUserId) hub.toUser(dentistUserId, "appointment.updated", payload);
+    hub.toRoles(["clerk", "admin"], "appointment.updated", payload);
+  }
+  return cancelled.length;
 }
 
 export async function sendAppointmentReminders({ db, notifier, config }) {

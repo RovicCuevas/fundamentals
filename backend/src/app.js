@@ -40,7 +40,8 @@ export function createApp(overrides = {}) {
     router,
     notifier: createNotifier({ db, config, provider: notificationProvider }),
     registerLimiter: new RateLimiter(20, 15 * 60_000),
-    passwordResetLimiter: new RateLimiter(10, 15 * 60_000),
+    passwordResetLimiter: new RateLimiter(3, 60 * 60_000),
+    passwordResetIpLimiter: new RateLimiter(10, 60 * 60_000),
   };
   app.markOverdueAppointmentsNeedsAttention = () => markOverdueAppointmentsNeedsAttention(app);
   app.expireUnpaidPendingAppointments = () => expireUnpaidPendingAppointments(app);
@@ -238,7 +239,11 @@ async function handle(app, req, res) {
       });
       return sendJson(res, 409, { error: { code: "duplicate", message: "A record with these details already exists" } });
     }
-    console.error(`[${req.method} ${url.pathname}]`, err);
+    console.error(`[${req.method} ${url.pathname}] internal error`, {
+      message: err instanceof Error ? err.message : String(err),
+      ...(err instanceof Error && err.stack ? { stack: err.stack } : {}),
+      ...(typeof err?.sql === "string" ? { sql: err.sql } : {}),
+    });
     return sendJson(res, 500, { error: { code: "internal_error", message: "Something went wrong" } });
   }
 }

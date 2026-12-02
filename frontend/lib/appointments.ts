@@ -90,17 +90,29 @@ export class ApiRequestError extends Error {
 
 export type AdminInsights = {
   range: { from: string; to: string };
+  diagnosticScope: {
+    appointmentStatus: "all";
+    dentistId: number | null;
+  };
   kpis: {
     appointments: number;
     completedRevenuePhp: number;
     cancellationRatePct: number;
-    noShowRiskCount: number;
+    noShowCount: number;
   };
   servicePerformance: Array<{
     serviceId: number;
     name: string;
     category: string;
     bookings: number;
+    statusCounts: {
+      pending: number;
+      confirmed: number;
+      declined: number;
+      cancelled: number;
+      completed: number;
+      noShow: number;
+    };
     completed: number;
     cancelled: number;
     revenuePhp: number;
@@ -113,6 +125,8 @@ export type AdminInsights = {
   }>;
   demographics: Array<{ category: string; ageBand: string; sex: string; appointments: number }>;
   paymentAudit: {
+    revenueMonth: string;
+    revenueStatus: RevenueAppointmentStatus;
     onlineBookings: number;
     onlineDepositsPaid: number;
     onlineDepositsPending: number;
@@ -122,6 +136,29 @@ export type AdminInsights = {
     clinicBalanceExpectedPhp: number;
     counterBalanceSettledPhp: number;
     counterBalanceUnrecordedPhp: number;
+    onlineBookingValueCentavos: number;
+    onlineBookingsIncludingCancelled: number;
+    cancelledOnlineBookings: number;
+    onlineDepositExpectedCentavos: number;
+    depositsReceivedCentavos: number;
+    depositNotRecordedCentavos: number;
+    depositNotRecordedCount: number;
+    onlineDepositsOther: number;
+    onlineDepositsPendingForChart: number;
+    onlineDepositsNoStatus: number;
+    clinicBalanceExpectedCentavos: number;
+    completedClinicBalanceExpectedCentavos: number;
+    completedOnlineVisits: number;
+    counterBalanceRecordedCentavos: number;
+    counterBalanceRecordedCount: number;
+    upcomingBalanceCentavos: number;
+    upcomingBalanceCount: number;
+    completedUnrecordedCentavos: number;
+    completedUnrecordedCount: number;
+    cancelledPaidDepositBookings: number;
+    cancelledPaidDepositsCentavos: number;
+    reconciliationMismatch: boolean;
+    reconciliationDifferenceCentavos: number;
     counterSettlementsTracked: boolean;
     counterPayments: Array<{
       appointmentId: number;
@@ -134,16 +171,53 @@ export type AdminInsights = {
     }>;
   };
   demandForecast: {
-    days: Array<{ date: string; predictedBookings: number }>;
+    forecastDays: 7 | 14 | 30;
+    dentistId: number | null;
+    dentists: Array<{ id: number; name: string }>;
+    days: Array<{
+      date: string;
+      weekday: number;
+      isClosed: boolean;
+      predictedBookings: number;
+      weekdayBaseline: number;
+      level: "peak" | "normal" | "lower" | "closed";
+    }>;
+    summary: {
+      busiest: { date: string; weekday: number; additionalDays: number } | null;
+      slowest: { date: string; weekday: number; additionalDays: number } | null;
+    };
     predictedTotal: number;
-    changePct: number;
+    changePct: number | null;
+    historyBookingCount: number;
+    weekdayHistory: Array<{
+      weekday: number;
+      bookingCount: number;
+      baseline: number;
+    }>;
+    openWeekdays: number[];
+    openDayCount: number;
+    closedDayCount: number;
+    lowData: boolean;
+    lowDataThreshold: number;
+    allDaysEqual: boolean;
   };
   revenueProjection: {
     month: string;
+    status: RevenueAppointmentStatus;
+    from: string;
+    to: string;
     confirmedBookings: number;
+    projectedRevenueCentavos: number;
     projectedRevenuePhp: number;
+    confirmedDepositsCentavos: number;
     confirmedDepositsPhp: number;
+    clinicBalanceExpectedCentavos: number;
     clinicBalanceExpectedPhp: number;
+    previousMonth: string;
+    previousMonthRevenueCentavos: number;
+    revenueChangeCentavos: number;
+    revenueChangePct: number | null;
+    revenueTrend: "higher" | "lower" | "unchanged";
   };
   noShowRisk: Array<{
     appointmentId: number;
@@ -157,6 +231,8 @@ export type AdminInsights = {
   }>;
   supplyForecast: Array<{ category: string; service: string; appointments: number }>;
 };
+
+export type RevenueAppointmentStatus = "all" | "confirmed" | "completed";
 
 export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
@@ -178,11 +254,22 @@ export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T
   return result;
 }
 
-export function getAdminInsights(from?: string, to?: string) {
+export function getAdminInsights(
+  from: string | undefined,
+  to: string | undefined,
+  forecastDays: 7 | 14 | 30,
+  dentistId: number | null,
+  revenueMonth: string,
+  revenueStatus: RevenueAppointmentStatus,
+) {
   const params = new URLSearchParams();
   if (from) params.set("from", from);
   if (to) params.set("to", to);
-  return apiRequest<AdminInsights>(`/api/admin/insights${params.size ? `?${params}` : ""}`);
+  params.set("forecastDays", String(forecastDays));
+  if (dentistId !== null) params.set("dentistId", String(dentistId));
+  params.set("revenueMonth", revenueMonth);
+  params.set("revenueStatus", revenueStatus);
+  return apiRequest<AdminInsights>(`/api/admin/insights${params.size ? `?${params}` : ""}`, { cache: "no-store" });
 }
 
 export function recordClinicSettlement(appointmentId: number) {
@@ -294,6 +381,14 @@ export function getDayAvailability(dentistId: number, serviceId: number, date: s
   }>(`/api/dentists/${dentistId}/availability?date=${date}&serviceId=${serviceId}`);
 }
 
+export function getRescheduleAvailability(appointmentId: number, date: string) {
+  const query = new URLSearchParams({ date });
+  return apiRequest<{
+    dayStatus: string;
+    slots: Array<{ startTime: string; endTime: string; available: boolean; reason?: string }>;
+  }>(`/api/appointments/${appointmentId}/availability?${query}`, { cache: "no-store" });
+}
+
 export function getAppointments(query: string) {
   return apiRequest<{ items: Appointment[]; total: number; page: number; pageSize: number }>(
     `/api/appointments?${query}`,
@@ -312,8 +407,144 @@ export type PatientProfile = {
   fullName: string;
   phone: string | null;
   email: string | null;
+  birthDate?: string | null;
+  sex?: "female" | "male" | "other" | null;
   medicalNotes?: string | null;
 };
+
+export type AdminPatientListItem = {
+  id: number;
+  patientId: string | null;
+  patientName: string;
+  gender: "female" | "male" | "other" | null;
+  age: number | null;
+  contactNumber: string | null;
+  email: string | null;
+  lastVisit: string | null;
+  lastService: string | null;
+  nextAppointment: { date: string; time: string } | null;
+  status: "active" | "inactive";
+};
+
+export type AdminPatientDetails = {
+  id: number;
+  patientId: string | null;
+  fullName: string;
+  birthDate: string | null;
+  age: number | null;
+  sex: "female" | "male" | "other" | null;
+  phone: string | null;
+  email: string | null;
+  address: string | null;
+  emergencyContact: string | null;
+  archived: boolean;
+};
+
+export type AdminPatientListQuery = {
+  q?: string;
+  status?: "all" | "active" | "inactive" | "archived";
+  dentistId?: number;
+  lastVisitFrom?: string;
+  lastVisitTo?: string;
+  hasUpcomingAppointment?: "yes" | "no";
+  sort?: "patientName" | "patientId" | "age" | "lastVisit" | "nextAppointment";
+  order?: "asc" | "desc";
+  page: number;
+  pageSize: number;
+};
+
+export function getAdminPatients(query: AdminPatientListQuery) {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== undefined && value !== "") params.set(key, String(value));
+  }
+  return apiRequest<{
+    items: AdminPatientListItem[];
+    total: number;
+    page: number;
+    pageSize: number;
+  }>(`/api/admin/patients?${params}`, { cache: "no-store" });
+}
+
+export function getAdminPatient(patientId: number) {
+  return apiRequest<AdminPatientDetails>(`/api/admin/patients/${patientId}`, { cache: "no-store" });
+}
+
+export function updateAdminPatient(patientId: number, input: {
+  fullName: string;
+  birthDate: string | null;
+  sex: "female" | "male" | "other" | null;
+  phone: string | null;
+  email: string | null;
+  address: string | null;
+  emergencyContact: string | null;
+}) {
+  return apiRequest<AdminPatientDetails>(`/api/admin/patients/${patientId}`, {
+    method: "PATCH",
+    body: JSON.stringify(input),
+  });
+}
+
+export function archiveAdminPatient(patientId: number) {
+  return apiRequest<{ id: number; archived: boolean }>(`/api/admin/patients/${patientId}/archive`, {
+    method: "POST",
+  });
+}
+
+export function restoreAdminPatient(patientId: number) {
+  return apiRequest<{ id: number; archived: boolean }>(`/api/admin/patients/${patientId}/restore`, {
+    method: "POST",
+  });
+}
+
+export function bulkArchiveAdminPatients(patientIds: number[]) {
+  return apiRequest<{ patientIds: number[]; archived: boolean }>("/api/admin/patients/bulk-archive", {
+    method: "POST",
+    body: JSON.stringify({ patientIds }),
+  });
+}
+
+export function bulkRestoreAdminPatients(patientIds: number[]) {
+  return apiRequest<{ patientIds: number[]; archived: boolean }>("/api/admin/patients/bulk-restore", {
+    method: "POST",
+    body: JSON.stringify({ patientIds }),
+  });
+}
+
+export function deleteAdminPatient(patientId: number) {
+  return apiRequest<{ deleted: boolean }>(`/api/admin/patients/${patientId}`, { method: "DELETE" });
+}
+
+export async function exportAdminPatientsCsv(patientIds: number[]) {
+  const response = await fetch("/api/admin/patients/export.csv", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ patientIds }),
+  });
+  if (!response.ok) {
+    const result = await readJsonResponse<ApiError>(response);
+    const message = result.error?.message ?? "The request could not be completed.";
+    const details = result.error?.details ? Object.values(result.error.details).join(". ") : "";
+    throw new ApiRequestError(details ? `${message}: ${details}` : message, result.error?.code);
+  }
+  return response.blob();
+}
+
+export function getMyPatientProfile() {
+  return apiRequest<PatientProfile>("/api/patients/me");
+}
+
+export function updateMyPatientProfile(input: {
+  fullName?: string;
+  birthDate?: string | null;
+  sex?: "female" | "male" | "other" | null;
+  phone?: string;
+}) {
+  return apiRequest<PatientProfile>("/api/patients/me", {
+    method: "PATCH",
+    body: JSON.stringify(input),
+  });
+}
 
 export function searchPatients(query: string) {
   return apiRequest<{ items: PatientProfile[]; total: number }>(
