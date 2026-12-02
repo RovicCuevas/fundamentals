@@ -16,14 +16,23 @@ import {
   type PatientProfile,
 } from "@/lib/appointments";
 
-function appointmentStarted(appointment: Appointment) {
-  if (appointment.canCompleteEarly === true) {
-    return true;
-  }
-
+function appointmentEnded(
+  appointment: Appointment,
+  currentTime: number
+) {
   return new Date(
-    `${appointment.date}T${appointment.startTime}:00+08:00`
-  ).getTime() <= Date.now();
+    `${appointment.date}T${appointment.endTime}:00+08:00`
+  ).getTime() <= currentTime;
+}
+
+function canCompleteAppointment(
+  appointment: Appointment,
+  currentTime: number
+) {
+  return (
+    appointment.canCompleteEarly === true ||
+    appointmentEnded(appointment, currentTime)
+  );
 }
 
 export default function WorkspacePage() {
@@ -43,6 +52,16 @@ export default function WorkspacePage() {
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
   const noteRequest = useRef(0);
+  const [currentTime, setCurrentTime] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setCurrentTime(Date.now());
+    }, 1000);
+
+    return () => window.clearInterval(timer);
+  }, []);
+
 
   const refreshNotes = useCallback(async (patientId: number) => {
     const result = await getDentistPatientNotes(patientId);
@@ -156,8 +175,8 @@ export default function WorkspacePage() {
   }
 
   async function markCompleted(appointment: Appointment) {
-    if (!appointmentStarted(appointment)) {
-      setError("This appointment cannot be completed before its start time.");
+    if (!canCompleteAppointment(appointment, Date.now())) {
+      setError("This appointment cannot be completed before its scheduled end time.");
       return;
     }
     if (!window.confirm("Mark this appointment as completed?")) return;
@@ -311,19 +330,36 @@ export default function WorkspacePage() {
                   <span className="text-[11px] font-semibold capitalize text-muted">{appointment.status.replace("_", " ")}</span>
                 </div>
                 {appointment.notes ? <p className="mt-2 whitespace-pre-wrap text-[13px] text-slate">{appointment.notes}</p> : null}
+
                 {appointment.status === "confirmed" ? (
                   <div className="mt-3 flex flex-wrap items-center gap-2">
-                    {appointment.needsAttention ? <span className="text-[11px] font-semibold text-amber-800">Awaiting outcome</span> : null}
-                    <button
-                      type="button"
-                      disabled={updatingAppointmentId === appointment.id || !appointmentStarted(appointment)}
-                      onClick={() => void markCompleted(appointment)}
-                      className="rounded-btn bg-primary px-3 py-2 text-[12px] font-semibold text-white hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      {updatingAppointmentId === appointment.id ? "Updating…" : "Mark completed"}
-                    </button>
+
+                    {appointmentEnded(appointment, currentTime) ? (
+                      <span className="text-[11px] font-semibold text-amber-800">
+                        Awaiting outcome
+                      </span>
+                    ) : null}
+
+                    {canCompleteAppointment(appointment, currentTime) ? (
+                      <button
+                        type="button"
+                        disabled={updatingAppointmentId === appointment.id}
+                        onClick={() => void markCompleted(appointment)}
+                        className="rounded-btn bg-primary px-3 py-2 text-[12px] font-semibold text-white hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        {updatingAppointmentId === appointment.id
+                          ? "Updating…"
+                          : "Mark completed"}
+                      </button>
+                    ) : (
+                      <p className="text-[11px] text-muted">
+                        Outcome actions will be available after the scheduled end time.
+                      </p>
+                    )}
+
                   </div>
                 ) : null}
+
                 {appointment.status === "completed" ? (
                   <FollowUpPanel appointment={appointment} />
                 ) : null}

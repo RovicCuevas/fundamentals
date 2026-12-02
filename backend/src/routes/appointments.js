@@ -586,15 +586,27 @@ export default function register(router) {
     ) {
       throw conflict("deposit_required", "The 50% online booking deposit must be paid before confirmation.");
     }
+
     const now = clinicNow(ctx.config);
     const startsAt = `${row.date} ${row.start_time}`;
+    const endsAt = `${row.date} ${row.end_time}`;
+    const currentDateTime = `${now.date} ${now.time}`;
+
+    // Allow early completion only for authorized defense test patients.
+    const canCompleteEarly =
+      status === "completed" &&
+      appointmentViewForUser(ctx, row, undefined).canCompleteEarly === true;
+
+    // Normal appointments must reach their scheduled end time
+    // before they can be marked completed or no-show.
     if (
       (status === "completed" || status === "no_show") &&
-      startsAt > `${now.date} ${now.time}`
+      endsAt > currentDateTime &&
+      !canCompleteEarly
     ) {
       throw conflict(
         "too_early",
-        "Only today's or past appointments can be marked completed or no-show"
+        "This appointment cannot be marked completed or no-show before its scheduled end time."
       );
     }
     if (ctx.user.role === "patient" && startsAt <= `${now.date} ${now.time}`) {

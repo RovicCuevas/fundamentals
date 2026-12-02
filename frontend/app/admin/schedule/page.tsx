@@ -29,16 +29,23 @@ function monthBounds(month: string) {
   return { from: `${month}-01`, to: `${month}-${String(endDay).padStart(2, "0")}` };
 }
 
-function appointmentStarted(appointment: Appointment) {
+
+function appointmentEnded(
+  appointment: Appointment,
+  currentTime: number
+) {
   return new Date(
-    `${appointment.date}T${appointment.startTime}:00+08:00`
-  ).getTime() <= Date.now();
+    `${appointment.date}T${appointment.endTime}:00+08:00`
+  ).getTime() <= currentTime;
 }
 
-function canCompleteAppointment(appointment: Appointment) {
+function canCompleteAppointment(
+  appointment: Appointment,
+  currentTime: number
+) {
   return (
     appointment.canCompleteEarly === true ||
-    appointmentStarted(appointment)
+    appointmentEnded(appointment, currentTime)
   );
 }
 
@@ -51,7 +58,16 @@ export default function AdminSchedulePage() {
   const [statusFilter, setStatusFilter] = useState<AppointmentStatusFilter>("all");
   const [refreshKey, setRefreshKey] = useState(0);
   const [error, setError] = useState("");
+  const [currentTime, setCurrentTime] = useState(() => Date.now());
   const loading = loadedMonth !== month;
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setCurrentTime(Date.now());
+    }, 1000);
+
+    return () => window.clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -133,10 +149,14 @@ export default function AdminSchedulePage() {
 
   async function setStatus(appointment: Appointment, status: "confirmed" | "declined" | "completed" | "no_show") {
     if (
-      (status === "completed" && !canCompleteAppointment(appointment)) ||
-      (status === "no_show" && !appointmentStarted(appointment))
+      (status === "completed" &&
+        !canCompleteAppointment(appointment, Date.now())) ||
+      (status === "no_show" &&
+        !appointmentEnded(appointment, Date.now()))
     ) {
-      setError("This appointment cannot be completed before its start time.");
+      setError(
+        "This appointment cannot be marked completed or no-show before its scheduled end time."
+      );
       return;
     }
     if ((status === "completed" || status === "no_show")
@@ -295,31 +315,53 @@ export default function AdminSchedulePage() {
                     </button>
                   </div>
                 ) : null}
+
                 {appointment.status === "confirmed" ? (
                   <div className="mt-3 flex flex-wrap items-center gap-2">
-                    {appointment.needsAttention ? (
+
+                    {appointmentEnded(appointment, currentTime) ? (
                       <span className="rounded-pill bg-amber-100 px-2.5 py-1 text-[11px] font-semibold text-amber-800">
                         Past appointment awaiting outcome
                       </span>
                     ) : null}
-                    <button
-                      type="button"
-                      disabled={updatingId === appointment.id || !canCompleteAppointment(appointment)}
-                      onClick={() => void setStatus(appointment, "completed")}
-                      className="rounded-btn bg-primary px-3 py-2 text-[12px] font-semibold text-white hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      {updatingId === appointment.id ? "Updating…" : "Mark completed"}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={updatingId === appointment.id || !appointmentStarted(appointment)}
-                      onClick={() => void setStatus(appointment, "no_show")}
-                      className="rounded-btn border border-red-200 px-3 py-2 text-[12px] font-semibold text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      Mark no-show
-                    </button>
+
+
+                    {canCompleteAppointment(appointment, currentTime) ? (
+                      <button
+                        type="button"
+                        disabled={updatingId === appointment.id}
+                        onClick={() => void setStatus(appointment, "completed")}
+                        className="rounded-btn bg-primary px-3 py-2 text-[12px] font-semibold text-white hover:bg-primary/90 disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        {updatingId === appointment.id
+                          ? "Updating…"
+                          : "Mark completed"}
+                      </button>
+                    ) : null}
+
+                    {canCompleteAppointment(appointment, currentTime) ? (
+                      <button
+                        type="button"
+                        disabled={
+                          updatingId === appointment.id ||
+                          !appointmentEnded(appointment, currentTime)
+                        }
+                        onClick={() => void setStatus(appointment, "no_show")}
+                        className="rounded-btn border border-red-200 px-3 py-2 text-[12px] font-semibold text-red-700 hover:bg-red-50 disabled:cursor-not-allowed disabled:opacity-60"
+                      >
+                        Mark no-show
+                      </button>
+                    ) : null}
+
+                    {!canCompleteAppointment(appointment, currentTime) ? (
+                      <p className="text-[11px] text-muted">
+                        Outcome actions will be available after the scheduled end time.
+                      </p>
+                    ) : null}
+
                   </div>
                 ) : null}
+
               </article>
             ))}
           </div>
