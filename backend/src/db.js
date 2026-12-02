@@ -57,11 +57,21 @@ function migrate(db) {
     medical_notes     TEXT,
     dentist_notes     TEXT,
     is_demo           INTEGER NOT NULL DEFAULT 0 CHECK (is_demo IN (0,1)),
+    archived          INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0,1)),
     created_by        INTEGER REFERENCES users(id),
     created_at        TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at        TEXT NOT NULL DEFAULT (datetime('now'))
   );
   CREATE INDEX IF NOT EXISTS idx_patients_name ON patients(full_name COLLATE NOCASE);
+
+  CREATE TABLE IF NOT EXISTS patient_audit_log (
+    actor_id    INTEGER NOT NULL REFERENCES users(id),
+    occurred_at TEXT NOT NULL DEFAULT (datetime('now')),
+    action      TEXT NOT NULL CHECK (action IN ('create','edit','archive','restore','delete','export')),
+    patient_id  INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_patient_audit_patient_time
+    ON patient_audit_log(patient_id, occurred_at);
 
   CREATE TABLE IF NOT EXISTS dentist_patient_notes (
     id          INTEGER PRIMARY KEY,
@@ -515,6 +525,13 @@ function migrate(db) {
   const patientColumns = db.prepare("PRAGMA table_info(patients)").all();
   if (!patientColumns.some((column) => column.name === "is_demo")) {
     db.exec("ALTER TABLE patients ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0 CHECK (is_demo IN (0,1))");
+  }
+  if (!patientColumns.some((column) => column.name === "archived")) {
+    db.exec("ALTER TABLE patients ADD COLUMN archived INTEGER NOT NULL DEFAULT 0 CHECK (archived IN (0,1))");
+  }
+  const patientArchiveAuditMigration = "20261202_add_patient_archive_and_audit_log";
+  if (!db.prepare("SELECT 1 FROM schema_migrations WHERE id = ?").get(patientArchiveAuditMigration)) {
+    db.prepare("INSERT INTO schema_migrations (id) VALUES (?)").run(patientArchiveAuditMigration);
   }
   const demoPatientMigration = "20261018_mark_seeded_demo_patient_profiles";
   if (!db.prepare("SELECT 1 FROM schema_migrations WHERE id = ?").get(demoPatientMigration)) {

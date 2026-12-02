@@ -1,7 +1,9 @@
 import { Reply, requireRole } from "../lib/router.js";
-import { addDays, clinicNow } from "../lib/time.js";
+import { addDays, ageFrom, clinicNow } from "../lib/time.js";
 import { conflict, invalid, notFound } from "../lib/errors.js";
 import { parseQuery } from "../lib/validate.js";
+import { tx } from "../db.js";
+import { parsePatientIds, recordPatientAudit } from "./patients.js";
 import {
   buildDemandForecast,
   DEMAND_FORECAST_LOW_DATA_THRESHOLD,
@@ -65,7 +67,7 @@ export default function register(router) {
     const finances = monthFinances;
 
     const completedCounterPayments = monthRows.filter(
-      (appt) => appt.status === "completed"
+      (appt) => appt.status === "completed" && appt.date <= today
     );
 
     const counterPayments = completedCounterPayments
@@ -374,12 +376,15 @@ export default function register(router) {
 
   router.post("/api/admin/appointments/:id/settlement", requireRole("admin"), (ctx) => {
     const appointment = ctx.db.prepare(
-      `SELECT a.id, a.status, a.source, s.price_php, pay.status AS payment_status, pay.amount_centavos
+      `SELECT a.id, a.date, a.status, a.source, s.price_php, pay.status AS payment_status, pay.amount_centavos
        FROM appointments a JOIN services s ON s.id = a.service_id
        LEFT JOIN appointment_payments pay ON pay.appointment_id = a.id
        WHERE a.id = ?`,
     ).get(ctx.params.id);
     if (!appointment) throw notFound("Appointment");
+    if (appointment.date > clinicNow(ctx.config).date) {
+      throw conflict("appointment_in_future", "Clinic balances can only be settled after the appointment date.");
+    }
     if (appointment.status !== "completed") {
       throw conflict("appointment_not_completed", "Clinic balances can only be settled for completed appointments.");
     }
@@ -482,6 +487,63 @@ export default function register(router) {
     return new Reply(200, csv, {
       "Content-Type": "text/csv; charset=utf-8",
       "Content-Disposition": `attachment; filename="smartcare-ledger-${date}.csv"`,
+    });
+  });
+
+  router.post("/api/admin/patients/export.csv", requireRole("admin"), (ctx) => {
+    const patientIds = parsePatientIds(ctx.body);
+    const now = clinicNow(ctx.config);
+    const placeholders = patientIds.map(() => "?").join(",");
+    const rows = ctx.db.prepare(
+      `SELECT p.id, p.code, p.full_name, p.sex, p.birth_date, p.phone,
+              COALESCE(NULLIF(p.email, ''), u.email) AS email,
+              CASE WHEN u.id IS NULL OR u.active = 1 THEN 'active' ELSE 'inactive' END AS status,
+              (SELECT a.date FROM appointments a
+               WHERE a.patient_id = p.id AND a.status = 'completed'
+               ORDER BY a.date DESC, a.start_time DESC, a.id DESC LIMIT 1) AS last_visit,
+              (SELECT s.name FROM appointments a JOIN services s ON s.id = a.service_id
+               WHERE a.patient_id = p.id AND a.status = 'completed'
+               ORDER BY a.date DESC, a.start_time DESC, a.id DESC LIMIT 1) AS last_service,
+              (SELECT a.date FROM appointments a
+               WHERE a.patient_id = p.id AND a.status IN ('pending', 'confirmed')
+                 AND (a.date > ? OR (a.date = ? AND a.start_time >= ?))
+               ORDER BY a.date ASC, a.start_time ASC, a.id ASC LIMIT 1) AS next_appointment_date,
+              (SELECT a.start_time FROM appointments a
+               WHERE a.patient_id = p.id AND a.status IN ('pending', 'confirmed')
+                 AND (a.date > ? OR (a.date = ? AND a.start_time >= ?))
+               ORDER BY a.date ASC, a.start_time ASC, a.id ASC LIMIT 1) AS next_appointment_time
+       FROM patients p LEFT JOIN users u ON u.id = p.user_id
+       WHERE p.is_demo = 0 AND p.archived = 0 AND p.id IN (${placeholders})
+       ORDER BY p.full_name COLLATE NOCASE`,
+    ).all(now.date, now.date, now.time, now.date, now.date, now.time, ...patientIds);
+    if (rows.length !== patientIds.length) throw notFound("Patient");
+
+    const lines = [[
+      "Patient ID", "Patient Name", "Gender", "Age", "Contact", "Email",
+      "Last Visit", "Last Service", "Next Appointment Date", "Next Appointment Time", "Status",
+    ]];
+    for (const patient of rows) {
+      lines.push([
+        patient.code,
+        patient.full_name,
+        patient.sex,
+        ageFrom(patient.birth_date, now.date),
+        patient.phone,
+        patient.email,
+        patient.last_visit,
+        patient.last_service,
+        patient.next_appointment_date,
+        patient.next_appointment_time,
+        patient.status,
+      ]);
+    }
+    const csv = `\uFEFF${lines.map((line) => line.map(csvCell).join(",")).join("\r\n")}\r\n`;
+    tx(ctx.db, () => {
+      for (const patient of rows) recordPatientAudit(ctx.db, ctx.user.id, "export", patient.id);
+    });
+    return new Reply(200, csv, {
+      "Content-Type": "text/csv; charset=utf-8",
+      "Content-Disposition": 'attachment; filename="smartcare-patients-selected.csv"',
     });
   });
 }

@@ -1,5 +1,9 @@
 import { createApp } from "./app.js";
+import { getPayMongoKeyMetadata, loadConfig, validatePayMongoConfig } from "./config.js";
 
+const payMongoConfig = loadConfig();
+console.log("[payments] PayMongo key configuration", getPayMongoKeyMetadata(payMongoConfig));
+validatePayMongoConfig(payMongoConfig);
 const { app, server, close } = createApp();
 server.listen(app.config.port, () => {
   console.log(`SmartCare API listening on http://localhost:${app.config.port}`);

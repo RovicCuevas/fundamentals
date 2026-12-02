@@ -1,7 +1,9 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { PageHeader } from "@/components/ui/empty-state";
+import { useAuth } from "@/components/auth/auth-provider";
+import { getAnalyticsGreeting } from "@/lib/analytics-greeting";
+import { formatDentistName } from "@/lib/format-dentist-name";
 import {
   getAdminInsights,
   recordClinicSettlement,
@@ -699,6 +701,8 @@ function OnlineDepositAuditCharts({ audit }: { audit: AdminInsights["paymentAudi
 }
 
 export default function AdminAnalyticsPage() {
+  const { session, ready: authReady } = useAuth();
+  const [greeting, setGreeting] = useState<string | null>(null);
   const today = clinicToday();
   const [from, setFrom] = useState(today);
   const [to, setTo] = useState(today);
@@ -716,6 +720,21 @@ export default function AdminAnalyticsPage() {
   const [activeForecastIndex, setActiveForecastIndex] = useState<number | null>(null);
   const [hoveredSlot, setHoveredSlot] = useState<string | null>(null);
   const [settlingId, setSettlingId] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!authReady) return;
+
+    const updateGreeting = () => {
+      const name = session?.name.trim();
+      setGreeting(getAnalyticsGreeting(
+        new Date(),
+        name ? formatDentistName(name) : undefined,
+      ));
+    };
+    updateGreeting();
+    const timer = window.setInterval(updateGreeting, 60_000);
+    return () => window.clearInterval(timer);
+  }, [authReady, session?.name]);
 
   useEffect(() => {
     let cancelled = false;
@@ -942,11 +961,12 @@ export default function AdminAnalyticsPage() {
 
   return (
     <div className="px-6 py-8 lg:px-8">
-      <PageHeader
-        kicker="Dentist / Admin · Clinic intelligence"
-        title="Analytics dashboard"
-        description="Understand what is driving clinic performance and use schedule-based forecasts to plan ahead."
-      />
+      <div className="mb-6">
+        <h1 className="min-h-[2.5rem] break-words font-heading text-[32px] font-bold tracking-tight text-heading">
+          {greeting ?? "\u00A0"}
+        </h1>
+        <p className="mt-1 text-[14px] text-muted">This is your dashboard.</p>
+      </div>
 
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2">

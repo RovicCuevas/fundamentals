@@ -101,11 +101,49 @@ export function ChatInbox({ role }: { role: ChatRole }) {
           }
         }
       }
-      const nextContacts = [...contactsById.values()];
-      setConversations(conversationResult.items);
-      setContacts(nextContacts);
-      setActiveContactId((current) => current ?? nextContacts[0]?.id ?? null);
-      setError("");
+      if (role === "admin") {
+        for (const conversation of conversationResult.items) {
+          if (!contactsById.has(conversation.patient.id)) {
+            contactsById.set(conversation.patient.id, {
+              id: conversation.patient.id,
+              name: conversation.patient.name,
+              secondary: "Existing conversation",
+            });
+          }
+        }
+      }
+      const allContacts = [...contactsById.values()];
+      let nextConversations = conversationResult.items;
+      const rawPatientId = role === "admin"
+        ? new URLSearchParams(window.location.search).get("patientId")
+        : null;
+      const requestedPatientId = Number(rawPatientId);
+      let requestedContactId: number | null = null;
+      let requestErrorMessage = "";
+      if (rawPatientId) {
+        if (!Number.isSafeInteger(requestedPatientId) || requestedPatientId < 1) {
+          requestErrorMessage = "The requested patient could not be opened.";
+        } else {
+          const contact = allContacts.find((item) => item.id === requestedPatientId);
+          if (!contact) {
+            requestErrorMessage = "No existing message thread is available for this patient.";
+          } else {
+            requestedContactId = contact.id;
+            const existing = conversationResult.items.find((item) => item.patient.id === contact.id);
+            if (!existing) {
+              const conversation = await apiRequest<Conversation>("/api/conversations", {
+                method: "POST",
+                body: JSON.stringify({ patientId: contact.id }),
+              });
+              nextConversations = [conversation, ...conversationResult.items.filter((item) => item.id !== conversation.id)];
+            }
+          }
+        }
+      }
+      setConversations(nextConversations);
+      setContacts(allContacts);
+      setActiveContactId((current) => requestedContactId ?? current ?? allContacts[0]?.id ?? null);
+      setError(requestErrorMessage);
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Could not load your conversations.");
     } finally {

@@ -3,12 +3,14 @@
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { PageHeader } from "@/components/ui/empty-state";
+import { getClinicDate } from "@/lib/clinic-date";
 import {
   createAppointment,
   createPatientProfile,
   createSlotHold,
   formatAppointmentDate,
   formatAppointmentTime,
+  getAdminPatient,
   getDayAvailability,
   getDentists,
   getServices,
@@ -20,17 +22,6 @@ import {
   type PatientProfile,
   type Service,
 } from "@/lib/appointments";
-
-function clinicToday() {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Manila",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(new Date());
-  const part = (type: string) => parts.find((item) => item.type === type)?.value ?? "";
-  return `${part("year")}-${part("month")}-${part("day")}`;
-}
 
 function isOrthodontic(service?: Service) {
   return Boolean(service && /ortho|braces/i.test(`${service.name} ${service.category}`));
@@ -51,7 +42,7 @@ export default function WalkInBookingPage() {
   const [dentists, setDentists] = useState<Dentist[]>([]);
   const [serviceId, setServiceId] = useState("");
   const [dentistId, setDentistId] = useState("");
-  const [date, setDate] = useState(clinicToday);
+  const [date, setDate] = useState(getClinicDate);
   const [time, setTime] = useState("");
   const [slots, setSlots] = useState<Array<{ startTime: string; endTime: string; available: boolean }>>([]);
   const [availabilityKey, setAvailabilityKey] = useState("");
@@ -118,6 +109,41 @@ export default function WalkInBookingPage() {
   }, []);
 
   useEffect(() => {
+    const rawPatientId = new URLSearchParams(window.location.search).get("patientId");
+    if (!rawPatientId) return;
+    const patientId = Number(rawPatientId);
+    if (!Number.isSafeInteger(patientId) || patientId < 1) return;
+    let cancelled = false;
+    getAdminPatient(patientId)
+      .then((patient) => {
+        if (cancelled) return;
+        if (patient.archived) {
+          setError("Archived patients cannot be booked from this flow.");
+          return;
+        }
+        const profile: PatientProfile = {
+          id: patient.id,
+          code: patient.patientId ?? String(patient.id),
+          fullName: patient.fullName,
+          phone: patient.phone,
+          email: patient.email,
+          birthDate: patient.birthDate,
+          sex: patient.sex,
+        };
+        setSelectedPatient(profile);
+        setPatients([profile]);
+        setSearch("");
+        setNewPatient(false);
+      })
+      .catch((requestError: unknown) => {
+        if (!cancelled) setError(requestError instanceof Error ? requestError.message : "Could not load the requested patient.");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
     if (!hold) return;
     const updateCountdown = () => {
       const secondsLeft = Math.max(0, Math.ceil((hold.expiresAt - Date.now()) / 1000));
@@ -138,10 +164,11 @@ export default function WalkInBookingPage() {
 
   useEffect(() => {
     const interval = window.setInterval(() => {
-      const today = clinicToday();
+      const today = getClinicDate();
       if (date < today) {
         void releaseActiveHold().catch(() => {});
         setDate(today);
+        setTime("");
       } else if (date === today) {
         setAvailabilityRefresh((current) => current + 1);
       }
@@ -298,7 +325,7 @@ export default function WalkInBookingPage() {
     event.preventDefault();
     setError("");
     if (!service || !dentist || !date || !time) {
-      setError("Choose a service, dentist, date, and available one-hour time.");
+      setError("Choose a service, dentist, and available one-hour time.");
       return;
     }
     const activeHold = holdRef.current;
@@ -427,7 +454,7 @@ export default function WalkInBookingPage() {
                       <input required minLength={2} maxLength={120} value={fullName} onChange={(event) => setFullName(event.target.value)} className="mt-1.5 w-full rounded-btn border border-border px-3 py-2.5 text-[13px] font-normal outline-none focus:border-primary" />
                     </label>
                     <label className="text-[12px] font-semibold text-heading">Birth date
-                      <input required type="date" max={clinicToday()} value={birthDate} onChange={(event) => setBirthDate(event.target.value)} className="mt-1.5 w-full rounded-btn border border-border px-3 py-2.5 text-[13px] font-normal outline-none focus:border-primary" />
+                      <input required type="date" max={getClinicDate()} value={birthDate} onChange={(event) => setBirthDate(event.target.value)} className="mt-1.5 w-full rounded-btn border border-border px-3 py-2.5 text-[13px] font-normal outline-none focus:border-primary" />
                     </label>
                     <label className="text-[12px] font-semibold text-heading">Sex
                       <select value={sex} onChange={(event) => setSex(event.target.value as typeof sex)} className="mt-1.5 w-full rounded-btn border border-border bg-white px-3 py-2.5 text-[13px] font-normal outline-none focus:border-primary">
@@ -456,16 +483,19 @@ export default function WalkInBookingPage() {
                   {allowedDentists.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
                 </select>
               </label>
-              <label className="text-[12px] font-semibold text-heading sm:col-span-2">Date
-                <input required type="date" min={clinicToday()} value={date} onChange={(event) => { void releaseActiveHold().catch(() => {}); currentAvailabilityKeyRef.current = `${dentist?.id ?? ""}:${serviceId}:${event.target.value}`; setDate(event.target.value); setTime(""); }} disabled={submitting || holdingTime} className="mt-1.5 w-full rounded-btn border border-border px-3 py-2.5 text-[13px] font-normal outline-none focus:border-primary" />
-              </label>
+              <div className="text-[12px] font-semibold text-heading sm:col-span-2">
+                <span>Date</span>
+                <p className="mt-1.5 rounded-btn border border-border bg-page px-3 py-2.5 text-[13px] font-normal">
+                  Today · {formatAppointmentDate(date)}
+                </p>
+              </div>
               <label className="text-[12px] font-semibold text-heading sm:col-span-2">Notes for this booking <span className="font-normal text-muted">(optional)</span>
                 <textarea value={bookingNotes} onChange={(event) => setBookingNotes(event.target.value)} maxLength={500} rows={3} placeholder="Add details to help prepare for this patient's visit." className="mt-1.5 w-full resize-y rounded-btn border border-border px-3 py-2.5 text-[13px] font-normal outline-none focus:border-primary" />
               </label>
             </div>
             {isOrthodontic(service) && !allowedDentists.length ? <p className="mt-3 text-[12px] text-danger">Doc Petil is not currently active; this service cannot be booked.</p> : null}
             <h3 className="mt-5 text-[13px] font-semibold text-heading">Available one-hour times</h3>
-            {date === clinicToday() ? <p className="mt-1 text-[11px] text-muted">Today’s availability refreshes automatically every 30 seconds.</p> : null}
+            {date === getClinicDate() ? <p className="mt-1 text-[11px] text-muted">Today’s availability refreshes automatically every 30 seconds.</p> : null}
             {loadingAvailability ? <p className="mt-2 text-[12px] text-muted">Checking the calendar…</p> : null}
             {holdingTime ? <p className="mt-2 text-[12px] text-muted" role="status">Reserving this time…</p> : null}
             {hold?.key === currentAvailabilityKey && time ? <p className="mt-2 text-[12px] text-success" role="status">Time reserved for {Math.floor(holdSecondsLeft / 60)}:{String(holdSecondsLeft % 60).padStart(2, "0")}.</p> : null}

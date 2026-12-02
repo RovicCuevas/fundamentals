@@ -10,6 +10,7 @@ import {
   Settings,
   Stethoscope,
   UserPlus,
+  Users,
   type LucideIcon,
 } from "lucide-react";
 import type { NavItem } from "@/lib/nav";
@@ -24,6 +25,7 @@ export const NAV_ICONS: Record<NavItem["icon"], LucideIcon> = {
   chart: BarChart3,
   barChart: BarChart3,
   messages: MessageCircle,
+  users: Users,
   settings: Settings,
   help: HelpCircle,
   logout: LogOut,

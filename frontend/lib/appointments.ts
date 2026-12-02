@@ -412,6 +412,124 @@ export type PatientProfile = {
   medicalNotes?: string | null;
 };
 
+export type AdminPatientListItem = {
+  id: number;
+  patientId: string | null;
+  patientName: string;
+  gender: "female" | "male" | "other" | null;
+  age: number | null;
+  contactNumber: string | null;
+  email: string | null;
+  lastVisit: string | null;
+  lastService: string | null;
+  nextAppointment: { date: string; time: string } | null;
+  status: "active" | "inactive";
+};
+
+export type AdminPatientDetails = {
+  id: number;
+  patientId: string | null;
+  fullName: string;
+  birthDate: string | null;
+  age: number | null;
+  sex: "female" | "male" | "other" | null;
+  phone: string | null;
+  email: string | null;
+  address: string | null;
+  emergencyContact: string | null;
+  archived: boolean;
+};
+
+export type AdminPatientListQuery = {
+  q?: string;
+  status?: "all" | "active" | "inactive" | "archived";
+  dentistId?: number;
+  lastVisitFrom?: string;
+  lastVisitTo?: string;
+  hasUpcomingAppointment?: "yes" | "no";
+  sort?: "patientName" | "patientId" | "age" | "lastVisit" | "nextAppointment";
+  order?: "asc" | "desc";
+  page: number;
+  pageSize: number;
+};
+
+export function getAdminPatients(query: AdminPatientListQuery) {
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(query)) {
+    if (value !== undefined && value !== "") params.set(key, String(value));
+  }
+  return apiRequest<{
+    items: AdminPatientListItem[];
+    total: number;
+    page: number;
+    pageSize: number;
+  }>(`/api/admin/patients?${params}`, { cache: "no-store" });
+}
+
+export function getAdminPatient(patientId: number) {
+  return apiRequest<AdminPatientDetails>(`/api/admin/patients/${patientId}`, { cache: "no-store" });
+}
+
+export function updateAdminPatient(patientId: number, input: {
+  fullName: string;
+  birthDate: string | null;
+  sex: "female" | "male" | "other" | null;
+  phone: string | null;
+  email: string | null;
+  address: string | null;
+  emergencyContact: string | null;
+}) {
+  return apiRequest<AdminPatientDetails>(`/api/admin/patients/${patientId}`, {
+    method: "PATCH",
+    body: JSON.stringify(input),
+  });
+}
+
+export function archiveAdminPatient(patientId: number) {
+  return apiRequest<{ id: number; archived: boolean }>(`/api/admin/patients/${patientId}/archive`, {
+    method: "POST",
+  });
+}
+
+export function restoreAdminPatient(patientId: number) {
+  return apiRequest<{ id: number; archived: boolean }>(`/api/admin/patients/${patientId}/restore`, {
+    method: "POST",
+  });
+}
+
+export function bulkArchiveAdminPatients(patientIds: number[]) {
+  return apiRequest<{ patientIds: number[]; archived: boolean }>("/api/admin/patients/bulk-archive", {
+    method: "POST",
+    body: JSON.stringify({ patientIds }),
+  });
+}
+
+export function bulkRestoreAdminPatients(patientIds: number[]) {
+  return apiRequest<{ patientIds: number[]; archived: boolean }>("/api/admin/patients/bulk-restore", {
+    method: "POST",
+    body: JSON.stringify({ patientIds }),
+  });
+}
+
+export function deleteAdminPatient(patientId: number) {
+  return apiRequest<{ deleted: boolean }>(`/api/admin/patients/${patientId}`, { method: "DELETE" });
+}
+
+export async function exportAdminPatientsCsv(patientIds: number[]) {
+  const response = await fetch("/api/admin/patients/export.csv", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ patientIds }),
+  });
+  if (!response.ok) {
+    const result = await readJsonResponse<ApiError>(response);
+    const message = result.error?.message ?? "The request could not be completed.";
+    const details = result.error?.details ? Object.values(result.error.details).join(". ") : "";
+    throw new ApiRequestError(details ? `${message}: ${details}` : message, result.error?.code);
+  }
+  return response.blob();
+}
+
 export function getMyPatientProfile() {
   return apiRequest<PatientProfile>("/api/patients/me");
 }

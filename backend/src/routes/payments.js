@@ -18,7 +18,47 @@ function paymentView(row) {
   };
 }
 
-async function payMongoRequest(config, path, init = {}) {
+function sanitizePayMongoErrorValue(value, secretKey) {
+  if (typeof value !== "string") return "";
+  let safeValue = value;
+  if (secretKey) {
+    const basicAuthorization = `Basic ${Buffer.from(`${secretKey}:`).toString("base64")}`;
+    safeValue = safeValue.replaceAll(basicAuthorization, "[redacted]");
+    safeValue = safeValue.replaceAll(secretKey, "[redacted]");
+  }
+  return safeValue.replace(/["']?authorization["']?\s*:\s*[^;,\r\n}]*/gi, "[redacted]").slice(0, 300);
+}
+
+function safeUrlLocation(value) {
+  try {
+    const url = new URL(value);
+    return { host: url.host, path: url.pathname };
+  } catch {
+    return { host: null, path: null, invalid: true };
+  }
+}
+
+function checkoutRequestShape(attributes) {
+  const urlFields = {};
+  for (const [field, value] of Object.entries(attributes)) {
+    if (field.endsWith("_url") && typeof value === "string") {
+      urlFields[field] = safeUrlLocation(value);
+    }
+  }
+  const imageUrls = attributes.line_items.flatMap((item) =>
+    Array.isArray(item.images) ? item.images.filter((url) => typeof url === "string") : [],
+  );
+  if (imageUrls.length) {
+    urlFields["line_items[].images"] = imageUrls.map(safeUrlLocation);
+  }
+  return {
+    fieldNames: Object.keys(attributes),
+    lineItemFieldNames: attributes.line_items.map((item) => Object.keys(item)),
+    urlFields,
+  };
+}
+
+export async function payMongoRequest(config, path, init = {}, requestShape) {
   if (!/^sk_(test|live)_[A-Za-z0-9_-]+$/.test(config.payMongoSecretKey)) {
     throw new HttpError(
       503,
@@ -48,16 +88,21 @@ async function payMongoRequest(config, path, init = {}) {
   }
   if (!response.ok) {
     const providerError = result?.errors?.[0];
-    const detail = typeof providerError?.detail === "string" ? providerError.detail.slice(0, 300) : "";
-    console.error("PayMongo request failed", {
+    const code = sanitizePayMongoErrorValue(providerError?.code, config.payMongoSecretKey);
+    const detail = sanitizePayMongoErrorValue(providerError?.detail, config.payMongoSecretKey);
+    console.error("PayMongo request failed", JSON.stringify({
       status: response.status,
-      code: providerError?.code,
+      code: code || undefined,
       detail: detail || undefined,
-    });
+      ...(requestShape ? { requestShape } : {}),
+    }));
+    const authenticationFailed = response.status === 401;
     throw new HttpError(
       502,
-      "payment_provider_error",
-      detail ? `PayMongo rejected the checkout request: ${detail}` : "PayMongo could not process the payment request.",
+      authenticationFailed ? "payment_provider_auth_failed" : "payment_provider_error",
+      authenticationFailed
+        ? "Payment provider authentication failed (check server configuration)."
+        : "PayMongo could not process the payment request.",
     );
   }
   return result.data;
@@ -387,28 +432,25 @@ export default function register(router) {
     cancelUrl.searchParams.set("payment", "cancelled");
     cancelUrl.searchParams.set("appointmentId", String(appointment.id));
 
+    const checkoutAttributes = {
+      line_items: [{
+        currency: "PHP",
+        amount: amountCentavos,
+        description: `50% booking deposit for ${appointment.service_name}`,
+        name: appointment.service_name,
+        quantity: 1,
+      }],
+      payment_method_types: ctx.config.payMongoPaymentMethods,
+      description: `Appointment ${appointment.reference}`,
+      reference_number: appointment.reference,
+      success_url: successUrl.toString(),
+      cancel_url: cancelUrl.toString(),
+      metadata: { appointment_id: String(appointment.id) },
+    };
     const checkout = await payMongoRequest(ctx.config, "/checkout_sessions", {
       method: "POST",
-      body: JSON.stringify({
-        data: {
-          attributes: {
-            line_items: [{
-              currency: "PHP",
-              amount: amountCentavos,
-              description: `50% booking deposit for ${appointment.service_name}`,
-              name: appointment.service_name,
-              quantity: 1,
-            }],
-            payment_method_types: ctx.config.payMongoPaymentMethods,
-            description: `Appointment ${appointment.reference}`,
-            reference_number: appointment.reference,
-            success_url: successUrl.toString(),
-            cancel_url: cancelUrl.toString(),
-            metadata: { appointment_id: String(appointment.id) },
-          },
-        },
-      }),
-    });
+      body: JSON.stringify({ data: { attributes: checkoutAttributes } }),
+    }, checkoutRequestShape(checkoutAttributes));
     if (!checkout.id || !checkout.attributes?.checkout_url) {
       throw new HttpError(502, "invalid_payment_response", "PayMongo did not return a checkout URL.");
     }

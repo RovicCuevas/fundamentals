@@ -7,7 +7,7 @@ import { createApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { openDb } from "../src/db.js";
 import { createNotifier, formatPhpCentavos } from "../src/services/notifier.js";
-import { addDays, clinicNow, weekdayOf } from "../src/lib/time.js";
+import { addDays, ageFrom, clinicNow, weekdayOf } from "../src/lib/time.js";
 import { signToken } from "../src/lib/security.js";
 import { createHmac } from "node:crypto";
 import { DEMO_PASSWORD } from "../src/seed.js";
@@ -748,6 +748,401 @@ describe("auth & access control", () => {
       body: { body: "Must be admin only" },
     })).status, 403);
   });
+
+  test("admin patient list is scoped, searchable, filterable, sortable, and paginated", async (t) => {
+    const db = srv.app.db;
+    const admin = await demo("admin");
+    const marker = `PhaseOne${Date.now()}`;
+    const createdUserIds = [];
+    const createdPatientIds = [];
+    const createdAppointmentReferences = [];
+    t.after(() => {
+      if (createdAppointmentReferences.length) {
+        const placeholders = createdAppointmentReferences.map(() => "?").join(",");
+        db.prepare(`DELETE FROM appointments WHERE reference IN (${placeholders})`).run(...createdAppointmentReferences);
+      }
+      if (createdPatientIds.length) {
+        const placeholders = createdPatientIds.map(() => "?").join(",");
+        db.prepare(`DELETE FROM patients WHERE id IN (${placeholders})`).run(...createdPatientIds);
+      }
+      if (createdUserIds.length) {
+        const placeholders = createdUserIds.map(() => "?").join(",");
+        db.prepare(`DELETE FROM users WHERE id IN (${placeholders})`).run(...createdUserIds);
+      }
+    });
+    const today = clinicNow(srv.app.config).date;
+    const lastVisitDate = addDays(today, -30);
+    const nextVisitDate = addDays(today, 30);
+    const dentistId = db.prepare("SELECT id FROM dentists ORDER BY id LIMIT 1").get().id;
+    const serviceId = db.prepare("SELECT id FROM services ORDER BY id LIMIT 1").get().id;
+
+    const inactiveUserId = Number(db.prepare(
+      `INSERT INTO users (role, email, password_hash, full_name, active)
+       VALUES ('patient', ?, 'unused-test-hash', ?, 0)`,
+    ).run(`${marker.toLowerCase()}-alpha@example.test`, `${marker} Alpha`).lastInsertRowid);
+    createdUserIds.push(inactiveUserId);
+
+    function insertPatient({ name, birthDate, phone, email, userId = null }) {
+      const result = db.prepare(
+        `INSERT INTO patients (user_id, full_name, birth_date, sex, phone, email, medical_notes, dentist_notes)
+         VALUES (?, ?, ?, 'female', ?, ?, 'private medical details', 'private clinical details')`,
+      ).run(userId, name, birthDate, phone, email);
+      const id = Number(result.lastInsertRowid);
+      createdPatientIds.push(id);
+      const code = `SC-${String(10000 + id).padStart(5, "0")}`;
+      db.prepare("UPDATE patients SET code = ? WHERE id = ?").run(code, id);
+      return { id, code };
+    }
+
+    const alpha = insertPatient({
+      name: `${marker} Alpha`,
+      birthDate: "2000-01-01",
+      phone: "+639177000001",
+      email: `${marker.toLowerCase()}-profile-alpha@example.test`,
+      userId: inactiveUserId,
+    });
+    const beta = insertPatient({
+      name: `${marker} Beta`,
+      birthDate: "1980-01-01",
+      phone: "+639177000002",
+      email: `${marker.toLowerCase()}-beta@example.test`,
+    });
+    const completedReference = `${marker}-completed`;
+    createdAppointmentReferences.push(completedReference);
+    db.prepare(
+      `INSERT INTO appointments
+         (reference, patient_id, dentist_id, service_id, date, start_time, end_time, status, source)
+       VALUES (?, ?, ?, ?, ?, '10:00', '11:00', 'completed', 'walk_in')`,
+    ).run(completedReference, alpha.id, dentistId, serviceId, lastVisitDate);
+    const upcomingReference = `${marker}-upcoming`;
+    createdAppointmentReferences.push(upcomingReference);
+    db.prepare(
+      `INSERT INTO appointments
+         (reference, patient_id, dentist_id, service_id, date, start_time, end_time, status, source)
+       VALUES (?, ?, ?, ?, ?, '10:00', '11:00', 'confirmed', 'walk_in')`,
+    ).run(upcomingReference, alpha.id, dentistId, serviceId, nextVisitDate);
+
+    const list = (params = {}) => {
+      const query = new URLSearchParams({ page: "1", pageSize: "20", ...params });
+      return api("GET", `/api/admin/patients?${query}`, { token: admin });
+    };
+    const byId = async (params = {}) => (await list({ q: marker, ...params })).body.items;
+
+    assert.equal((await api("GET", "/api/admin/patients")).status, 401);
+    for (const role of ["patient", "clerk"]) {
+      assert.equal((await api("GET", "/api/admin/patients", { token: await demo(role) })).status, 403);
+    }
+    const dentistUserId = Number(db.prepare(
+      `INSERT INTO users (role, email, password_hash, full_name)
+       VALUES ('dentist', ?, 'unused-test-hash', 'Phase One Dentist')`,
+    ).run(`${marker.toLowerCase()}-dentist@example.test`).lastInsertRowid);
+    createdUserIds.push(dentistUserId);
+    const dentistToken = signToken(
+      { sub: dentistUserId, sessionVersion: 1 },
+      srv.app.config.jwtSecret,
+      60,
+    );
+    assert.equal((await api("GET", "/api/admin/patients", { token: dentistToken })).status, 403);
+
+    for (const term of [
+      `${marker} Alpha`,
+      alpha.code,
+      "+639177000001",
+      `${marker.toLowerCase()}-alpha@example.test`,
+      `${marker.toLowerCase()}-profile-alpha@example.test`,
+    ]) {
+      const response = await list({ q: term });
+      assert.equal(response.status, 200, JSON.stringify(response.body));
+      assert.deepEqual(response.body.items.map((item) => item.id), [alpha.id]);
+    }
+
+    assert.deepEqual((await byId({ status: "inactive" })).map((item) => item.id), [alpha.id]);
+    assert.deepEqual((await byId({ status: "active" })).map((item) => item.id), [beta.id]);
+    assert.deepEqual((await byId({ dentistId: String(dentistId) })).map((item) => item.id), [alpha.id]);
+    assert.deepEqual((await byId({
+      lastVisitFrom: lastVisitDate,
+      lastVisitTo: lastVisitDate,
+    })).map((item) => item.id), [alpha.id]);
+    assert.deepEqual((await byId({ hasUpcomingAppointment: "yes" })).map((item) => item.id), [alpha.id]);
+    assert.deepEqual((await byId({ hasUpcomingAppointment: "no" })).map((item) => item.id), [beta.id]);
+
+    const sortCases = [
+      ["patientName", "asc", [alpha.id, beta.id]],
+      ["patientId", "desc", [beta.id, alpha.id]],
+      ["age", "asc", [alpha.id, beta.id]],
+      ["lastVisit", "asc", [alpha.id, beta.id]],
+      ["nextAppointment", "asc", [alpha.id, beta.id]],
+    ];
+    for (const [sort, order, expected] of sortCases) {
+      assert.deepEqual((await byId({ sort, order })).map((item) => item.id), expected, `${sort} ${order}`);
+    }
+
+    const firstPage = await list({ q: marker, pageSize: "1" });
+    const secondPage = await list({ q: marker, page: "2", pageSize: "1" });
+    assert.equal(firstPage.status, 200);
+    assert.equal(firstPage.body.total, 2);
+    assert.equal(firstPage.body.items.length, 1);
+    assert.equal(secondPage.body.items.length, 1);
+    assert.notEqual(firstPage.body.items[0].id, secondPage.body.items[0].id);
+
+    const alphaRow = (await byId()).find((item) => item.id === alpha.id);
+    assert.equal(alphaRow.status, "inactive");
+    assert.equal(alphaRow.age, ageFrom("2000-01-01", today));
+    assert.equal(alphaRow.gender, "female");
+    assert.equal(alphaRow.lastVisit, lastVisitDate);
+    assert.equal(alphaRow.lastService, db.prepare("SELECT name FROM services WHERE id = ?").get(serviceId).name);
+    assert.deepEqual(alphaRow.nextAppointment, { date: nextVisitDate, time: "10:00" });
+    assert.equal(Object.hasOwn(alphaRow, "medicalNotes"), false);
+    assert.equal(Object.hasOwn(alphaRow, "dentistNotes"), false);
+    assert.equal(Object.hasOwn(alphaRow, "appointmentNotes"), false);
+  });
+});
+
+test("admin patient archive and bulk actions are role-protected and audited", async (t) => {
+  const db = srv.app.db;
+  const admin = await demo("admin");
+  const clerk = await demo("clerk");
+  const marker = `Lifecycle${Date.now()}`;
+  const createdPatientIds = [];
+  t.after(() => {
+    if (createdPatientIds.length) {
+      const placeholders = createdPatientIds.map(() => "?").join(",");
+      db.prepare(`DELETE FROM patients WHERE id IN (${placeholders})`).run(...createdPatientIds);
+    }
+  });
+
+  async function createPatient(name) {
+    const response = await api("POST", "/api/patients", {
+      token: admin,
+      body: { fullName: name, birthDate: "1990-03-04", sex: "female" },
+    });
+    assert.equal(response.status, 201, JSON.stringify(response.body));
+    createdPatientIds.push(response.body.id);
+    return response.body;
+  }
+
+  const first = await createPatient(`${marker} First`);
+  const second = await createPatient(`${marker} Second`);
+  const forbiddenDetails = await api("GET", `/api/admin/patients/${first.id}`, { token: clerk });
+  assert.equal(forbiddenDetails.status, 403);
+  const forbiddenEdit = await api("PATCH", `/api/admin/patients/${first.id}`, {
+    token: clerk,
+    body: { fullName: `${marker} Unauthorized` },
+  });
+  assert.equal(forbiddenEdit.status, 403);
+  const details = await api("GET", `/api/admin/patients/${first.id}`, { token: admin });
+  assert.equal(details.status, 200);
+  assert.equal(Object.hasOwn(details.body, "medicalNotes"), false);
+  const invalidEdit = await api("PATCH", `/api/admin/patients/${first.id}`, {
+    token: admin,
+    body: { phone: "not-a-phone" },
+  });
+  assert.equal(invalidEdit.status, 422);
+  const edited = await api("PATCH", `/api/admin/patients/${first.id}`, {
+    token: admin,
+    body: { fullName: `${marker} Edited` },
+  });
+  assert.equal(edited.status, 200);
+
+  assert.equal((await api("POST", `/api/admin/patients/${first.id}/archive`, { token: clerk })).status, 403);
+  const archived = await api("POST", `/api/admin/patients/${first.id}/archive`, { token: admin });
+  assert.equal(archived.status, 200, JSON.stringify(archived.body));
+  assert.deepEqual((await api("GET", `/api/admin/patients?q=${marker}` , { token: admin })).body.items.map((item) => item.id), [second.id]);
+  assert.deepEqual((await api("GET", `/api/admin/patients?status=archived&q=${marker}`, { token: admin })).body.items.map((item) => item.id), [first.id]);
+
+  const bulkArchived = await api("POST", "/api/admin/patients/bulk-archive", {
+    token: admin,
+    body: { patientIds: [second.id] },
+  });
+  assert.equal(bulkArchived.status, 200, JSON.stringify(bulkArchived.body));
+  assert.deepEqual(
+    (await api("GET", `/api/admin/patients?status=archived&q=${marker}`, { token: admin })).body.items.map((item) => item.id),
+    [first.id, second.id],
+  );
+  assert.equal((await api("POST", "/api/admin/patients/bulk-restore", {
+    token: clerk,
+    body: { patientIds: [first.id, second.id] },
+  })).status, 403);
+  const restored = await api("POST", "/api/admin/patients/bulk-restore", {
+    token: admin,
+    body: { patientIds: [first.id, second.id] },
+  });
+  assert.equal(restored.status, 200, JSON.stringify(restored.body));
+  assert.equal((await api("POST", `/api/admin/patients/${first.id}/archive`, { token: admin })).status, 200);
+  assert.equal((await api("POST", `/api/admin/patients/${first.id}/restore`, { token: admin })).status, 200);
+  assert.deepEqual(
+    (await api("GET", `/api/admin/patients?q=${marker}`, { token: admin })).body.items.map((item) => item.id),
+    [first.id, second.id],
+  );
+
+  const audit = db.prepare(
+    "SELECT actor_id, occurred_at, action, patient_id FROM patient_audit_log WHERE patient_id IN (?, ?) ORDER BY action, patient_id",
+  ).all(first.id, second.id);
+  assert.deepEqual(
+    audit.map((entry) => [entry.action, entry.patient_id]),
+    [
+      ["archive", first.id],
+      ["archive", first.id],
+      ["archive", second.id],
+      ["create", first.id],
+      ["create", second.id],
+      ["edit", first.id],
+      ["restore", first.id],
+      ["restore", first.id],
+      ["restore", second.id],
+    ],
+  );
+  assert.ok(audit.every((entry) => entry.actor_id && entry.occurred_at));
+  assert.deepEqual(
+    db.prepare("PRAGMA table_info(patient_audit_log)").all().map((column) => column.name).sort(),
+    ["action", "actor_id", "occurred_at", "patient_id"],
+  );
+});
+
+test("permanent patient deletion is archived-only, history-guarded, and preserves linked accounts", async (t) => {
+  const db = srv.app.db;
+  const admin = await demo("admin");
+  const clerk = await demo("clerk");
+  const marker = `DeleteGuard${Date.now()}`;
+  const patientIds = [];
+  const appointmentReferences = [];
+  const linkedUserIds = [];
+  t.after(() => {
+    if (patientIds.length) {
+      const placeholders = patientIds.map(() => "?").join(",");
+      db.prepare(`DELETE FROM conversations WHERE patient_id IN (${placeholders})`).run(...patientIds);
+    }
+    if (appointmentReferences.length) {
+      const placeholders = appointmentReferences.map(() => "?").join(",");
+      db.prepare(`DELETE FROM appointments WHERE reference IN (${placeholders})`).run(...appointmentReferences);
+    }
+    if (patientIds.length) {
+      const placeholders = patientIds.map(() => "?").join(",");
+      db.prepare(`DELETE FROM patients WHERE id IN (${placeholders})`).run(...patientIds);
+    }
+    if (linkedUserIds.length) {
+      const placeholders = linkedUserIds.map(() => "?").join(",");
+      db.prepare(`DELETE FROM users WHERE id IN (${placeholders})`).run(...linkedUserIds);
+    }
+  });
+
+  function insertPatient(name, userId = null) {
+    const result = db.prepare(
+      "INSERT INTO patients (user_id, code, full_name) VALUES (?, ?, ?)",
+    ).run(userId, `${marker}-${patientIds.length + 1}`, name);
+    const id = Number(result.lastInsertRowid);
+    patientIds.push(id);
+    return id;
+  }
+
+  const noHistoryId = insertPatient(`${marker} No history`);
+  const clinicalHistoryId = insertPatient(`${marker} Clinical history`);
+  const appointmentHistoryId = insertPatient(`${marker} Appointment history`);
+  const linkedUserId = Number(db.prepare(
+    `INSERT INTO users (role, email, password_hash, full_name)
+     VALUES ('patient', ?, 'unused-test-hash', ?)`,
+  ).run(`${marker.toLowerCase()}@example.test`, `${marker} Linked`).lastInsertRowid);
+  linkedUserIds.push(linkedUserId);
+  const messageHistoryId = insertPatient(`${marker} Message history`, linkedUserId);
+
+  db.prepare(
+    "INSERT INTO dentist_patient_notes (patient_id, created_by, body) VALUES (?, ?, ?)",
+  ).run(clinicalHistoryId, db.prepare("SELECT id FROM users WHERE role = 'admin' ORDER BY id LIMIT 1").get().id, "Clinical history");
+  const dentistId = db.prepare("SELECT id FROM dentists ORDER BY id LIMIT 1").get().id;
+  const serviceId = db.prepare("SELECT id FROM services ORDER BY id LIMIT 1").get().id;
+  const appointmentReference = `${marker}-appointment`;
+  appointmentReferences.push(appointmentReference);
+  const appointmentId = Number(db.prepare(
+    `INSERT INTO appointments
+       (reference, patient_id, dentist_id, service_id, date, start_time, end_time, status, source)
+     VALUES (?, ?, ?, ?, ?, '10:00', '11:00', 'completed', 'walk_in')`,
+  ).run(appointmentReference, appointmentHistoryId, dentistId, serviceId, clinicNow(srv.app.config).date).lastInsertRowid);
+  db.prepare(
+    `INSERT INTO appointment_payments
+       (appointment_id, provider_checkout_id, checkout_url, amount_centavos, status)
+     VALUES (?, ?, 'https://example.test/checkout', 10000, 'paid')`,
+  ).run(appointmentId, `${marker}-payment`);
+  const conversationId = Number(db.prepare(
+    "INSERT INTO conversations (patient_id, dentist_id) VALUES (?, ?)",
+  ).run(messageHistoryId, dentistId).lastInsertRowid);
+  db.prepare(
+    "INSERT INTO messages (conversation_id, sender_user_id, body) VALUES (?, ?, ?)",
+  ).run(conversationId, linkedUserId, "Message history");
+
+  const activeDelete = await api("DELETE", `/api/admin/patients/${noHistoryId}`, { token: admin });
+  assert.equal(activeDelete.status, 409);
+  for (const id of patientIds) {
+    assert.equal((await api("POST", `/api/admin/patients/${id}/archive`, { token: admin })).status, 200);
+  }
+  assert.equal((await api("DELETE", `/api/admin/patients/${noHistoryId}`, { token: clerk })).status, 403);
+  assert.equal((await api("DELETE", `/api/admin/patients/${noHistoryId}`, { token: admin })).status, 200);
+  assert.equal(db.prepare("SELECT 1 FROM patients WHERE id = ?").get(noHistoryId), undefined);
+  assert.equal(db.prepare("SELECT 1 FROM patient_audit_log WHERE patient_id = ? AND action = 'delete'").get(noHistoryId) !== undefined, true);
+
+  for (const id of [clinicalHistoryId, appointmentHistoryId, messageHistoryId]) {
+    const refused = await api("DELETE", `/api/admin/patients/${id}`, { token: admin });
+    assert.equal(refused.status, 409, JSON.stringify(refused.body));
+    assert.equal(refused.body.error.message, "This patient has history and can only be restored, not deleted.");
+    assert.ok(db.prepare("SELECT 1 FROM patients WHERE id = ? AND archived = 1").get(id));
+  }
+  assert.equal(db.prepare("SELECT 1 FROM users WHERE id = ?").get(linkedUserId) !== undefined, true);
+
+  const secondLinkedUserId = Number(db.prepare(
+    `INSERT INTO users (role, email, password_hash, full_name)
+     VALUES ('patient', ?, 'unused-test-hash', ?)`,
+  ).run(`${marker.toLowerCase()}-second@example.test`, `${marker} Linked second`).lastInsertRowid);
+  linkedUserIds.push(secondLinkedUserId);
+  const linkedNoHistoryId = insertPatient(`${marker} Linked no history`, secondLinkedUserId);
+  assert.equal((await api("POST", `/api/admin/patients/${linkedNoHistoryId}/archive`, { token: admin })).status, 200);
+  const linkedRefused = await api("DELETE", `/api/admin/patients/${linkedNoHistoryId}`, { token: admin });
+  assert.equal(linkedRefused.status, 409);
+  assert.equal(linkedRefused.body.error.message, "Patients with a linked portal account cannot be permanently deleted.");
+  assert.ok(db.prepare("SELECT 1 FROM patients WHERE id = ? AND archived = 1").get(linkedNoHistoryId));
+});
+
+test("patient CSV export is selected, admin-only, and audited", async (t) => {
+  const db = srv.app.db;
+  const admin = await demo("admin");
+  const clerk = await demo("clerk");
+  const marker = `Export${Date.now()}`;
+  const createdPatientIds = [];
+  t.after(() => {
+    if (createdPatientIds.length) {
+      const placeholders = createdPatientIds.map(() => "?").join(",");
+      db.prepare(`DELETE FROM patients WHERE id IN (${placeholders})`).run(...createdPatientIds);
+    }
+  });
+
+  async function createPatient(name) {
+    const response = await api("POST", "/api/patients", {
+      token: admin,
+      body: { fullName: name, birthDate: "1990-03-04", sex: "male" },
+    });
+    assert.equal(response.status, 201);
+    createdPatientIds.push(response.body.id);
+    return response.body;
+  }
+  const selected = await createPatient(`=HYPERLINK("example") ${marker}`);
+  const unselected = await createPatient(`${marker} Unselected`);
+
+  const forbidden = await api("POST", "/api/admin/patients/export.csv", {
+    token: clerk,
+    body: { patientIds: [selected.id] },
+  });
+  assert.equal(forbidden.status, 403);
+  const exported = await api("POST", "/api/admin/patients/export.csv", {
+    token: admin,
+    body: { patientIds: [selected.id] },
+  });
+  assert.equal(exported.status, 200);
+  assert.match(exported.headers.get("content-type"), /text\/csv/);
+  assert.match(exported.body, new RegExp(selected.code));
+  assert.ok(exported.body.includes("'=HYPERLINK("));
+  assert.doesNotMatch(exported.body, new RegExp(unselected.code));
+  assert.equal(
+    db.prepare("SELECT action FROM patient_audit_log WHERE patient_id = ? AND action = 'export'").get(selected.id)?.action,
+    "export",
+  );
 });
 
 test("chat messages can be edited and deleted by their sender", async () => {
@@ -1198,7 +1593,7 @@ describe("booking flow", { concurrency: false }, () => {
     assert.deepEqual(config.body, {
       enabled: false,
       depositPercent: 50,
-      paymentMethods: ["card", "gcash", "grab_pay", "paymaya"],
+      paymentMethods: ["card", "gcash", "paymaya"],
       message: "The clinic's backend must be configured with a PayMongo secret key beginning with sk_test_ or sk_live_.",
     });
     const checkout = await api("POST", "/api/payments/checkout", { token: maria, body: { appointmentId: apptId } });
@@ -1220,12 +1615,43 @@ describe("booking flow", { concurrency: false }, () => {
       }
       return nativeFetch(input, init);
     };
-    const rejectedCheckout = await api("POST", "/create-checkout-session", {
-      token: maria,
-      body: { appointmentId: apptId, totalServiceAmount: 800 },
-    });
+    const payMongoErrorLogs = [];
+    const originalConsoleError = console.error;
+    console.error = (...args) => {
+      if (args[0] === "PayMongo request failed") payMongoErrorLogs.push(args[1]);
+      else originalConsoleError(...args);
+    };
+    let rejectedCheckout;
+    try {
+      rejectedCheckout = await api("POST", "/create-checkout-session", {
+        token: maria,
+        body: { appointmentId: apptId, totalServiceAmount: 800 },
+      });
+    } finally {
+      console.error = originalConsoleError;
+    }
     assert.equal(rejectedCheckout.status, 502);
-    assert.match(rejectedCheckout.body.error.message, /Payment method is not enabled/);
+    assert.equal(rejectedCheckout.body.error.message, "PayMongo could not process the payment request.");
+    assert.equal(payMongoErrorLogs.length, 1);
+    assert.equal(typeof payMongoErrorLogs[0], "string");
+    const errorLog = JSON.parse(payMongoErrorLogs[0]);
+    const requestShape = errorLog.requestShape;
+    const frontendBase = new URL(srv.app.config.frontendUrl);
+    assert.deepEqual(requestShape.fieldNames, [
+      "line_items",
+      "payment_method_types",
+      "description",
+      "reference_number",
+      "success_url",
+      "cancel_url",
+      "metadata",
+    ]);
+    assert.deepEqual(requestShape.lineItemFieldNames, [["currency", "amount", "description", "name", "quantity"]]);
+    assert.deepEqual(requestShape.urlFields, {
+      success_url: { host: frontendBase.host, path: "/patient/appointments" },
+      cancel_url: { host: frontendBase.host, path: "/patient/appointments" },
+    });
+    assert.doesNotMatch(JSON.stringify(requestShape), /\?|appointmentId=|sk_test_mock|authorization/i);
 
     let checkoutAttributes;
     globalThis.fetch = async (input, init) => {
@@ -1240,7 +1666,7 @@ describe("booking flow", { concurrency: false }, () => {
           checkoutAttributes = payload.data.attributes;
           assert.equal(payload.data.attributes.line_items[0].amount, 40_000);
           assert.equal(payload.data.attributes.line_items[0].currency, "PHP");
-          assert.deepEqual(payload.data.attributes.payment_method_types, ["card", "gcash", "grab_pay", "paymaya"]);
+          assert.deepEqual(payload.data.attributes.payment_method_types, ["card", "gcash", "paymaya"]);
           const checkoutId = `cs_mock_${payload.data.attributes.metadata.appointment_id}`;
           return new Response(JSON.stringify({
             data: { id: checkoutId, attributes: { checkout_url: "https://checkout.test/session", status: "active" } },
@@ -1270,8 +1696,13 @@ describe("booking flow", { concurrency: false }, () => {
     assert.equal(created.body.depositAmountPhp, 400);
     assert.equal(created.body.remainingAmountPhp, 400);
     assert.equal(created.body.checkoutUrl, "https://checkout.test/session");
-    assert.equal(new URL(checkoutAttributes.success_url).searchParams.get("payment"), "success");
-    assert.equal(new URL(checkoutAttributes.cancel_url).searchParams.get("payment"), "cancelled");
+    for (const [field, paymentStatus] of [["success_url", "success"], ["cancel_url", "cancelled"]]) {
+      const redirectUrl = new URL(checkoutAttributes[field]);
+      assert.equal(redirectUrl.origin, frontendBase.origin);
+      assert.equal(redirectUrl.pathname, "/patient/appointments");
+      assert.equal(redirectUrl.searchParams.get("payment"), paymentStatus);
+    }
+    assert.ok(checkoutAttributes.line_items.every((item) => !Object.hasOwn(item, "images")));
   });
 
   test("failed PayMongo payments can be retried with a new checkout session", async () => {
@@ -2102,6 +2533,40 @@ describe("admin analytics & ledger", () => {
     assert.equal(audited.body.paymentAudit.counterPayments.some((item) => item.appointmentId === appointmentId), false);
   });
 
+  test("admins cannot settle balances for future-dated appointments", async () => {
+    const admin = await demo("admin");
+    const { db } = srv.app;
+    const futureDate = addDays(clinicNow(srv.app.config).date, 1);
+    const suffix = Date.now();
+    const patientId = Number(db.prepare(
+      "INSERT INTO patients (code, full_name, is_demo) VALUES (?, ?, 0)",
+    ).run(`SC-FUTURE-BALANCE-${suffix}`, "Future Balance Test Patient").lastInsertRowid);
+    const dentistId = db.prepare("SELECT id FROM dentists WHERE active = 1 ORDER BY id LIMIT 1").get().id;
+    const serviceId = db.prepare("SELECT id FROM services ORDER BY id LIMIT 1").get().id;
+    const appointmentId = Number(db.prepare(
+      `INSERT INTO appointments (reference, patient_id, dentist_id, service_id, date, start_time, end_time, status, source)
+       VALUES (?, ?, ?, ?, ?, '08:00', '09:00', 'completed', 'walk_in')`,
+    ).run(`SC-FUTURE-BALANCE-${suffix}`, patientId, dentistId, serviceId, futureDate).lastInsertRowid);
+
+    const settlement = await api("POST", `/api/admin/appointments/${appointmentId}/settlement`, {
+      token: admin,
+      body: {},
+    });
+    assert.equal(settlement.status, 409, JSON.stringify(settlement.body));
+    assert.equal(errCode(settlement), "appointment_in_future");
+
+    const audited = await api(
+      "GET",
+      `/api/admin/insights?from=${futureDate}&to=${futureDate}&revenueMonth=${futureDate.slice(0, 7)}`,
+      { token: admin },
+    );
+    assert.equal(audited.status, 200, JSON.stringify(audited.body));
+    assert.equal(
+      audited.body.paymentAudit.counterPayments.some((item) => item.appointmentId === appointmentId),
+      false,
+    );
+  });
+
   test("insights validate forecast ranges and filter demand by dentist", async () => {
     const admin = await demo("admin");
     const { db } = srv.app;
@@ -2543,7 +3008,7 @@ describe("admin analytics & ledger", () => {
 
   test("online deposit audit reconciles non-cancelled bookings using recorded payment statuses", async () => {
     const admin = await demo("admin");
-    const date = "2098-04-15";
+    const date = addDays(clinicNow(srv.app.config).date, -1);
     const { db } = srv.app;
     const patientId = Number(db.prepare(
       "INSERT INTO patients (code, full_name, is_demo) VALUES ('SC-RCNAUDIT1', 'Reconciliation Test', 0)",
@@ -2587,7 +3052,7 @@ describe("admin analytics & ledger", () => {
 
     const response = await api(
       "GET",
-      `/api/admin/insights?from=${date}&to=${date}&revenueMonth=2098-04&revenueStatus=all`,
+      `/api/admin/insights?from=${date}&to=${date}&revenueMonth=${date.slice(0, 7)}&revenueStatus=all`,
       { token: admin },
     );
     assert.equal(response.status, 200, JSON.stringify(response.body));
@@ -2620,14 +3085,15 @@ describe("admin analytics & ledger", () => {
     assert.ok(Number.isFinite(empty.body.paymentAudit.onlineBookingValueCentavos));
     assert.ok(Number.isFinite(empty.body.paymentAudit.reconciliationDifferenceCentavos));
 
-    const overRecordedId = booking("SC-RCNAUDIT9", "completed", "paid", "2098-06-17");
+    const overRecordedDate = addDays(`${date.slice(0, 7)}-01`, -1);
+    const overRecordedId = booking("SC-RCNAUDIT9", "completed", "paid", overRecordedDate);
     const overRecordedSettlement = await api("POST", `/api/admin/appointments/${overRecordedId}/settlement`, { token: admin, body: {} });
     assert.equal(overRecordedSettlement.status, 200);
     db.prepare("UPDATE appointment_counter_payments SET amount_centavos = ? WHERE appointment_id = ?")
       .run(expectedDepositCentavos + 1, overRecordedId);
     const mismatch = await api(
       "GET",
-      "/api/admin/insights?from=2098-06-17&to=2098-06-17&revenueMonth=2098-06&revenueStatus=all",
+      `/api/admin/insights?from=${overRecordedDate}&to=${overRecordedDate}&revenueMonth=${overRecordedDate.slice(0, 7)}&revenueStatus=all`,
       { token: admin },
     );
     assert.equal(mismatch.status, 200);

@@ -11,6 +11,7 @@ export type NavItem = {
     | "chart"
     | "barChart"
     | "messages"
+    | "users"
     | "settings"
     | "help"
     | "logout";
@@ -34,6 +35,7 @@ export const adminNav: NavItem[] = [
   { href: "/admin", label: "Admin Analytics & Capacity", icon: "barChart" },
   { href: "/admin/schedule", label: "Appointment Calendar", icon: "calendarDays" },
   { href: "/admin/walk-ins", label: "Walk-in Booking", icon: "userPlus" },
+  { href: "/admin/patients", label: "Patients", icon: "users" },
   { href: "/admin/messages", label: "Patient Messages", icon: "messages" },
   { href: "/admin/clinic-setup", label: "Clinic Setup", icon: "settings" },
   { href: "/admin/workspace", label: "Chairside Clinical Workspace", icon: "stethoscope" },
