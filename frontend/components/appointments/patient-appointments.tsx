@@ -5,11 +5,12 @@ import { useEffect, useState } from "react";
 import { Star } from "lucide-react";
 import { PageHeader } from "@/components/ui/empty-state";
 import { MonthCalendar } from "@/components/ui/month-calendar";
+import { formatDentistName } from "@/lib/format-dentist-name";
 import {
   formatAppointmentDate,
   formatAppointmentTime,
   getAppointments,
-  getDayAvailability,
+  getRescheduleAvailability,
   createSlotHold,
   rescheduleAppointment,
   startPaymentCheckout,
@@ -248,7 +249,7 @@ function VisitReview({
   return (
     <form onSubmit={submit} className="mt-4 rounded-card border border-divider bg-page/50 p-4">
       <fieldset>
-        <legend className="text-[13px] font-semibold text-heading">How satisfied were you with your visit with Dr. {appointment.dentist.name}?</legend>
+        <legend className="text-[13px] font-semibold text-heading">How satisfied were you with your visit with {formatDentistName(appointment.dentist.name)}?</legend>
         <div
           className="mt-2 flex items-center gap-1"
           role="radiogroup"
@@ -315,11 +316,12 @@ export function PatientAppointments() {
   const [selectedDate, setSelectedDate] = useState(clinicToday);
   const [appointments, setAppointments] = useState<Appointment[]>([]);
   const [loadedScope, setLoadedScope] = useState<AppointmentScope | null>(null);
-  const [updatingId, setUpdatingId] = useState<number | null>(null);
+  const [cancellingId, setCancellingId] = useState<number | null>(null);
+  const [savingRescheduleId, setSavingRescheduleId] = useState<number | null>(null);
   const [reschedulingId, setReschedulingId] = useState<number | null>(null);
   const [rescheduleDate, setRescheduleDate] = useState("");
   const [rescheduleTime, setRescheduleTime] = useState("");
-  const [rescheduleSlots, setRescheduleSlots] = useState<Array<{ startTime: string; endTime: string; available: boolean }>>([]);
+  const [rescheduleSlots, setRescheduleSlots] = useState<Array<{ startTime: string; endTime: string; available: boolean; reason?: string }>>([]);
   const [rescheduleSlotsLoading, setRescheduleSlotsLoading] = useState(false);
   const [checkoutId, setCheckoutId] = useState<number | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
@@ -352,20 +354,16 @@ export function PatientAppointments() {
 
   useEffect(() => {
     const appointment = appointments.find((item) => item.id === reschedulingId);
-    if (!appointment || !rescheduleDate) {
+    if (!appointment || !rescheduleDate || rescheduleDate < clinicToday()) {
       return;
     }
     let cancelled = false;
-    getDayAvailability(appointment.dentist.id, appointment.service.id, rescheduleDate)
+    getRescheduleAvailability(appointment.id, rescheduleDate)
       .then((result) => {
         if (cancelled) return;
-        const slots = result.slots.filter((slot) => slot.available);
-        if (rescheduleDate === appointment.date && !slots.some((slot) => slot.startTime === appointment.startTime)) {
-          slots.push({ startTime: appointment.startTime, endTime: appointment.endTime, available: true });
-          slots.sort((a, b) => a.startTime.localeCompare(b.startTime));
-        }
+        const slots = result.slots;
         setRescheduleSlots(slots);
-        setRescheduleTime((current) => slots.some((slot) => slot.startTime === current) ? current : "");
+        setRescheduleTime((current) => slots.some((slot) => slot.startTime === current && slot.available) ? current : "");
       })
       .catch((requestError: unknown) => {
         if (!cancelled) {
@@ -460,8 +458,12 @@ export function PatientAppointments() {
   }, []);
 
   async function cancelAppointment(id: number) {
+    if (savingRescheduleId === id) {
+      setError("Please wait for the time change to finish before cancelling.");
+      return;
+    }
     if (!window.confirm("Patient cancellations are free until 24 hours before the appointment. Continue?")) return;
-    setUpdatingId(id);
+    setCancellingId(id);
     setError("");
     try {
       const updated = await updateAppointmentStatus(id, "cancelled");
@@ -469,9 +471,8 @@ export function PatientAppointments() {
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Could not cancel this appointment.");
     } finally {
-      setUpdatingId(null);
+      setCancellingId(null);
     }
-
   }
 
   async function submitReschedule(appointment: Appointment) {
@@ -479,8 +480,9 @@ export function PatientAppointments() {
       setError("Choose a new date and time before rescheduling.");
       return;
     }
-    setUpdatingId(appointment.id);
+    setSavingRescheduleId(appointment.id);
     setError("");
+    setPaymentNotice("");
     try {
       const hold = await createSlotHold({
         serviceId: appointment.service.id,
@@ -495,13 +497,16 @@ export function PatientAppointments() {
         holdId: hold.id,
       });
       setAppointments((current) => current.map((item) => item.id === appointment.id ? updated : item));
+      setCalendarMonth(monthOf(updated.date));
+      setSelectedDate(updated.date);
       setReschedulingId(null);
       setRescheduleDate("");
       setRescheduleTime("");
+      setPaymentNotice("Your appointment time was updated and is waiting for clinic confirmation.");
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Could not reschedule this appointment.");
     } finally {
-      setUpdatingId(null);
+      setSavingRescheduleId(null);
     }
   }
 
@@ -614,7 +619,7 @@ export function PatientAppointments() {
             <div className="mt-3 grid gap-1 text-[13px] text-slate sm:grid-cols-2">
               <p>{formatAppointmentDate(appointment.date)}</p>
               <p>{formatAppointmentTime(appointment.startTime)} – {formatAppointmentTime(appointment.endTime)}</p>
-              <p>Dr. {appointment.dentist.name}</p>
+              <p>{formatDentistName(appointment.dentist.name)}</p>
               <p>{appointment.service.durationMin} minutes · {new Intl.NumberFormat("en-PH", { style: "currency", currency: "PHP" }).format(appointment.service.pricePhp)}</p>
             </div>
             {appointment.payment.status !== "not_required" ? (
@@ -690,7 +695,7 @@ export function PatientAppointments() {
                 ) : null}
                 <button
                   type="button"
-                  disabled={updatingId === appointment.id}
+                  disabled={cancellingId === appointment.id || savingRescheduleId === appointment.id}
                   onClick={() => {
                     setReschedulingId(appointment.id);
                     setRescheduleDate(appointment.date);
@@ -704,11 +709,11 @@ export function PatientAppointments() {
                 </button>
                 <button
                   type="button"
-                  disabled={updatingId === appointment.id}
+                  disabled={cancellingId === appointment.id}
                   onClick={() => void cancelAppointment(appointment.id)}
                   className="rounded-btn border border-border px-3 py-2 text-[12px] font-semibold text-danger hover:bg-danger/5 disabled:opacity-60"
                 >
-                  {updatingId === appointment.id ? "Cancelling…" : "Cancel appointment"}
+                  {cancellingId === appointment.id ? "Cancelling…" : "Cancel appointment"}
                 </button>
               </div>
             ) : null}
@@ -721,11 +726,13 @@ export function PatientAppointments() {
                     <input
                       type="date"
                       value={rescheduleDate}
+                      min={clinicToday()}
                       onChange={(event) => {
-                        setRescheduleDate(event.target.value);
+                        const date = event.target.value;
+                        setRescheduleDate(date);
                         setRescheduleTime("");
                         setRescheduleSlots([]);
-                        setRescheduleSlotsLoading(true);
+                        setRescheduleSlotsLoading(!!date && date >= clinicToday());
                       }}
                       className="mt-1 block rounded-btn border border-border bg-white px-2 py-2 text-[12px]"
                     />
@@ -742,19 +749,25 @@ export function PatientAppointments() {
                         {rescheduleSlotsLoading ? "Loading times..." : "Select a time"}
                       </option>
                       {rescheduleSlots.map((slot) => (
-                        <option key={slot.startTime} value={slot.startTime}>
-                          {formatAppointmentTime(slot.startTime)} – {formatAppointmentTime(slot.endTime)}
+                        <option key={slot.startTime} value={slot.startTime} disabled={!slot.available}>
+                          {`${formatAppointmentTime(slot.startTime)} – ${formatAppointmentTime(slot.endTime)} (${slot.available ? "Available" : slot.reason === "booked" ? "Booked" : "Unavailable"})`}
                         </option>
                       ))}
                     </select>
                   </label>
                 </div>
-                {!rescheduleSlotsLoading && rescheduleDate && rescheduleSlots.length === 0 ? (
+                {rescheduleDate && rescheduleDate < clinicToday() ? (
+                  <p className="mt-2 text-[12px] text-muted">Past dates cannot be rescheduled. Choose today or a future date.</p>
+                ) : null}
+                {!rescheduleSlotsLoading && rescheduleDate >= clinicToday() && rescheduleSlots.length === 0 ? (
                   <p className="mt-2 text-[12px] text-muted">No one-hour slots are available on this date.</p>
                 ) : null}
+                {!rescheduleSlotsLoading && rescheduleDate >= clinicToday() && rescheduleSlots.length > 0 && !rescheduleSlots.some((slot) => slot.available) ? (
+                  <p className="mt-2 text-[12px] text-muted">No open times are available on this date.</p>
+                ) : null}
                 <div className="mt-3 flex gap-2">
-                  <button type="button" disabled={updatingId === appointment.id} onClick={() => void submitReschedule(appointment)} className="rounded-btn bg-primary px-3 py-2 text-[12px] font-semibold text-white disabled:opacity-60">
-                    {updatingId === appointment.id ? "Saving..." : "Save new time"}
+                  <button type="button" disabled={savingRescheduleId === appointment.id || cancellingId === appointment.id || rescheduleSlotsLoading || !rescheduleTime} onClick={() => void submitReschedule(appointment)} className="rounded-btn bg-primary px-3 py-2 text-[12px] font-semibold text-white disabled:opacity-60">
+                    {savingRescheduleId === appointment.id ? "Saving..." : "Save new time"}
                   </button>
                   <button type="button" onClick={() => setReschedulingId(null)} className="rounded-btn border border-border px-3 py-2 text-[12px] font-semibold text-muted">
                     Keep current time

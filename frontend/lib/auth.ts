@@ -1,3 +1,5 @@
+import { readJsonResponse } from "@/lib/api-response";
+
 export const ROLES = ["patient", "admin"] as const;
 export type AuthRole = (typeof ROLES)[number];
 export type Role = AuthRole | "clerk";
@@ -65,4 +67,51 @@ export async function updateAdminProfile(input: {
   const data = await response.json() as { fullName?: string; profileImageUrl?: string; error?: { message?: string } };
   if (!response.ok) throw new Error(data.error?.message ?? "Could not update your profile.");
   return data;
+}
+
+type PasswordResetResponse = {
+  message?: string;
+  resetToken?: string;
+  error?: { message?: string };
+};
+
+async function postPasswordReset<T extends PasswordResetResponse>(
+  path: string,
+  input: Record<string, string>,
+): Promise<T> {
+  const response = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  const data = await readJsonResponse<T>(response);
+  if (!response.ok) throw new Error(data.error?.message ?? "Password recovery failed. Please try again.");
+  return data;
+}
+
+export async function requestPasswordResetOtp(email: string): Promise<{ message: string }> {
+  const result = await postPasswordReset<{ message: string }>("/api/auth/forgot-password", { email });
+  return { message: result.message };
+}
+
+export async function verifyPasswordResetOtp(
+  email: string,
+  otp: string,
+): Promise<{ resetToken: string }> {
+  const result = await postPasswordReset<{ resetToken: string }>("/api/auth/verify-otp", { email, otp });
+  if (!result.resetToken) throw new Error("The server did not return a password reset token.");
+  return { resetToken: result.resetToken };
+}
+
+export async function resetPassword(
+  resetToken: string,
+  newPassword: string,
+  confirmPassword: string,
+): Promise<{ message: string }> {
+  const result = await postPasswordReset<{ message: string }>("/api/auth/reset-password", {
+    resetToken,
+    newPassword,
+    confirmPassword,
+  });
+  return { message: result.message };
 }

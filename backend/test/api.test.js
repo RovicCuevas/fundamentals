@@ -6,7 +6,7 @@ import path from "node:path";
 import { createApp } from "../src/app.js";
 import { loadConfig } from "../src/config.js";
 import { openDb } from "../src/db.js";
-import { createNotifier } from "../src/services/notifier.js";
+import { createNotifier, formatPhpCentavos } from "../src/services/notifier.js";
 import { addDays, clinicNow, weekdayOf } from "../src/lib/time.js";
 import { signToken } from "../src/lib/security.js";
 import { createHmac } from "node:crypto";
@@ -59,6 +59,87 @@ before(async () => {
 after(async () => {
   globalThis.fetch = nativeFetch;
   await srv.close();
+});
+
+test("appointments list count query has a PostgreSQL-compatible alias", async () => {
+  const db = srv.app.db;
+  const originalPrepare = db.prepare;
+  db.prepare = function (sql) {
+    if (sql.startsWith("SELECT COUNT(*) AS n FROM (")) {
+      assert.match(sql, /\)\s+AS\s+appointment_rows\s*$/i);
+    }
+    return originalPrepare.call(db, sql);
+  };
+
+  try {
+    const response = await api("GET", "/api/appointments?scope=upcoming&pageSize=100&order=asc", {
+      token: await demo("patient"),
+    });
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    assert.ok(Number.isInteger(response.body.total));
+    assert.ok(Array.isArray(response.body.items));
+  } finally {
+    db.prepare = originalPrepare;
+  }
+});
+
+test("appointment email uses the configured provider and delivery failure is non-blocking", async () => {
+  const db = srv.app.db;
+  const appointment = db.prepare("SELECT id, patient_id FROM appointments WHERE reference = 'SC-DEMO01'").get();
+  const userId = db.prepare("SELECT user_id FROM patients WHERE id = ?").get(appointment.patient_id).user_id;
+  const config = loadConfig({
+    jwtSecret: "t".repeat(40),
+    faceDescriptorKey: "a".repeat(64),
+    notificationProvider: "brevo-api",
+    brevoApiKey: "test-key",
+    notificationFromEmail: "sender@example.test",
+  });
+  const originalFetch = globalThis.fetch;
+  const originalError = console.error;
+  const requests = [];
+  const errorLogs = [];
+  globalThis.fetch = async (url, init) => {
+    requests.push({ url, init });
+    return new Response(JSON.stringify({ messageId: "test-message-id" }), {
+      status: requests.length === 1 ? 201 : 503,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  console.error = (...args) => errorLogs.push(args);
+
+  try {
+    const notifier = createNotifier({ db, config });
+    const delivered = await notifier.send({
+      userId,
+      appointmentId: appointment.id,
+      template: "appointment_confirmed",
+      dedupeKey: `appointment:${appointment.id}:api-provider-success`,
+      data: appointment,
+    });
+    assert.equal(delivered, true);
+    assert.equal(requests[0].url, "https://api.brevo.com/v3/smtp/email");
+
+    const failed = await notifier.send({
+      userId,
+      appointmentId: appointment.id,
+      template: "appointment_confirmed",
+      dedupeKey: `appointment:${appointment.id}:api-provider-failure`,
+      data: appointment,
+    });
+    assert.equal(failed, false);
+    assert.equal(
+      db.prepare("SELECT status FROM notification_log WHERE dedupe_key = ?")
+        .get(`appointment:${appointment.id}:api-provider-failure`).status,
+      "failed",
+    );
+    assert.ok(errorLogs.some(([message, details]) =>
+      message === "Could not send appointment notification" &&
+      details.appointmentId === appointment.id &&
+      details.template === "appointment_confirmed"));
+  } finally {
+    globalThis.fetch = originalFetch;
+    console.error = originalError;
+  }
 });
 
 describe("auth & access control", () => {
@@ -122,15 +203,29 @@ describe("auth & access control", () => {
         assert.equal(known.status, unknown.status);
         assert.deepEqual(known.body, unknown.body);
         const resetMessage = notifications.at(-1);
-        const resetToken = new URL(resetMessage.body.match(/https?:\/\/\S+/)[0]).searchParams.get("token");
+        const otp = resetMessage.text.match(/code is (\d{6})/)?.[1];
+        assert.ok(otp);
+        const verification = await api("POST", "/api/auth/verify-otp", {
+          body: { email, otp },
+        });
+        assert.equal(verification.status, 200);
+        const resetToken = verification.body.resetToken;
         assert.ok(resetToken);
         const reset = await api("POST", "/api/auth/reset-password", {
-          body: { token: resetToken, newPassword: "NewPassw0rdOK" },
+          body: {
+            resetToken,
+            newPassword: "NewPassw0rdOK",
+            confirmPassword: "NewPassw0rdOK",
+          },
         });
         assert.equal(reset.status, 200);
         assert.equal((await api("GET", "/api/auth/me", { token: oldToken })).status, 401);
         assert.equal((await api("POST", "/api/auth/reset-password", {
-          body: { token: resetToken, newPassword: "AnotherPassw0rdOK" },
+          body: {
+            resetToken,
+            newPassword: "AnotherPassw0rdOK",
+            confirmPassword: "AnotherPassw0rdOK",
+          },
         })).status, 422);
         assert.equal((await api("POST", "/api/auth/login", {
           body: { email, password: "NewPassw0rdOK" },
@@ -157,6 +252,11 @@ describe("auth & access control", () => {
       assert.equal(first[0].channel, "email");
       assert.equal(first[0].status, "sent");
       assert.equal(first[0].dedupe_key, `appointment:${booking.body.id}:booking_received:email`);
+      const email = notifications.find((message) =>
+        message.template === "booking_received" && message.appointmentId === booking.body.id);
+      assert.ok(email);
+      assert.ok(email.text.includes(booking.body.reference));
+      assert.equal(typeof email.html, "string");
     });
 
     test("appointment reminders are idempotent and honor opt-out", async () => {
@@ -175,7 +275,7 @@ describe("auth & access control", () => {
       srv.app.config.clock = originalClock;
     });
 
-    test("Brevo API provider sends the configured message without logging its body", async () => {
+    test("Brevo API provider sends auth text without logging its body", async () => {
       const calls = [];
       const originalFetch = globalThis.fetch;
       const originalInfo = console.info;
@@ -201,20 +301,17 @@ describe("auth & access control", () => {
         const user = srv.app.db.prepare("SELECT id FROM users WHERE email = ?").get("maria.santos@smartcare.test");
         assert.equal(await notifier.send({
           userId: user.id,
-          template: "booking_received",
+          template: "email_verification",
           dedupeKey: "brevo-api-test",
-          data: { reference: "SC-TEST", date: "2026-12-01", startTime: "10:00" },
+          data: { verificationUrl: "https://smartcare.example.test/verify?token=sample" },
         }), true);
         assert.equal(calls.length, 1);
         assert.equal(calls[0].url, "https://api.brevo.com/v3/smtp/email");
         assert.equal(calls[0].init.headers["api-key"], "test-key");
-        assert.equal(JSON.parse(calls[0].init.body).sender.email, "sender@example.test");
-        const brevoResponseLog = infoCalls.find(([label]) => label === "[brevo] response");
-        assert.deepEqual(brevoResponseLog?.[1], {
-          status: 201,
-          ok: true,
-          body: JSON.stringify({ messageId: "test-message-id" }),
-        });
+        const requestBody = JSON.parse(calls[0].init.body);
+        assert.equal(requestBody.sender.email, "sender@example.test");
+        assert.equal(requestBody.textContent, "Use this link to verify your email: https://smartcare.example.test/verify?token=sample");
+        assert.equal(infoCalls.some(([label]) => label === "[brevo] response"), false);
       } finally {
         globalThis.fetch = originalFetch;
         console.info = originalInfo;
@@ -240,9 +337,9 @@ describe("auth & access control", () => {
         await assert.rejects(
           () => notifier.send({
             userId: user.id,
-            template: "appointment_rescheduled",
+            template: "email_verification",
             dedupeKey: "brevo-error-test",
-            data: { reference: "SC-ERROR", date: "2026-12-01", startTime: "10:00" },
+            data: { verificationUrl: "https://smartcare.example.test/verify?token=secret-test" },
           }),
           (error) => {
             assert.match(error.message, /HTTP 401/);
@@ -281,14 +378,14 @@ describe("auth & access control", () => {
         await assert.rejects(
           () => notifier.send({
             userId: user.id,
-            template: "appointment_rescheduled",
+            template: "email_verification",
             dedupeKey: "brevo-timeout-test",
-            data: { reference: "SC-TIMEOUT", date: "2026-12-01", startTime: "10:00" },
+            data: { verificationUrl: "https://smartcare.example.test/verify?token=secret-test" },
           }),
           (error) => {
             assert.match(error.message, /timed out/i);
             assert.doesNotMatch(error.message, /secret-test-key/);
-            assert.doesNotMatch(error.message, /SC-TIMEOUT/);
+            assert.doesNotMatch(error.message, /secret-test/);
             return true;
           },
         );
@@ -324,6 +421,69 @@ describe("auth & access control", () => {
         srv.app.db.prepare("SELECT status FROM notification_log WHERE dedupe_key = ?").get("retry-notification-test").status,
         "sent",
       );
+    });
+
+    test("payment failure webhook emails only on a pending-to-failed transition", async () => {
+      const db = srv.app.db;
+      const patient = db.prepare(
+        `SELECT p.id AS patient_id, p.user_id
+         FROM patients p
+         JOIN users u ON u.id = p.user_id
+         WHERE u.active = 1
+         ORDER BY p.id LIMIT 1`,
+      ).get();
+      const dentist = db.prepare("SELECT id FROM dentists WHERE active = 1 ORDER BY id LIMIT 1").get();
+      const service = db.prepare("SELECT id, price_php FROM services WHERE active = 1 ORDER BY id LIMIT 1").get();
+      const appointmentId = Number(db.prepare(
+        `INSERT INTO appointments
+         (reference, patient_id, dentist_id, service_id, date, start_time, end_time, status, source)
+         VALUES (?, ?, ?, ?, ?, '10:00', '11:00', 'pending', 'online_portal')`,
+      ).run(
+        "SC-WEBHOOK-FAILED",
+        patient.patient_id,
+        dentist.id,
+        service.id,
+        futureWorkday(30),
+      ).lastInsertRowid);
+      const checkoutId = `checkout-failed-${appointmentId}`;
+      const amountCentavos = Math.floor(Number(service.price_php) * 50);
+      db.prepare(
+        `INSERT INTO appointment_payments
+         (appointment_id, provider_checkout_id, checkout_url, amount_centavos)
+         VALUES (?, ?, ?, ?)`,
+      ).run(appointmentId, checkoutId, "https://checkout.example.test", amountCentavos);
+      const rawBody = JSON.stringify({
+        data: {
+          attributes: {
+            type: "payment.failed",
+            data: { id: checkoutId, attributes: {} },
+          },
+        },
+      });
+      const timestamp = String(Math.floor(Date.now() / 1000));
+      const signature = createHmac("sha256", "whsec_mock").update(`${timestamp}.${rawBody}`).digest("hex");
+      const deliver = () => nativeFetch(`${base}/api/webhooks/paymongo`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Paymongo-Signature": `t=${timestamp},te=${signature}`,
+        },
+        body: rawBody,
+      });
+
+      assert.equal((await deliver()).status, 200);
+      assert.equal((await deliver()).status, 200);
+      const logRows = db.prepare(
+        "SELECT status FROM notification_log WHERE appointment_id = ? AND template = 'payment_failed'",
+      ).all(appointmentId);
+      assert.equal(logRows.length, 1);
+      assert.equal(logRows[0].status, "sent");
+      const email = notifications.find((message) =>
+        message.template === "payment_failed" && message.appointmentId === appointmentId);
+      assert.ok(email);
+      assert.match(email.subject, /^Payment could not be completed · SC-WEBHOOK-FAILED$/);
+      assert.ok(email.text.includes(`Deposit amount: ${formatPhpCentavos(amountCentavos)}`));
+      assert.equal(typeof email.html, "string");
     });
 
     test("authenticated users can list their own notifications", async () => {
@@ -957,6 +1117,46 @@ describe("booking flow", { concurrency: false }, () => {
     }
   });
 
+  test("cannot mark a future appointment completed in defense test mode", async () => {
+    const admin = await demo("admin");
+    const db = srv.app.db;
+    const patientId = db.prepare("SELECT id FROM patients WHERE code = 'SC-98214'").get().id;
+    const patientEmail = db.prepare(
+      `SELECT u.email
+       FROM patients p
+       JOIN users u ON u.id = p.user_id
+       WHERE p.id = ?`,
+    ).get(patientId).email;
+    const originalConfig = {
+      clock: srv.app.config.clock,
+      defenseMode: srv.app.config.defenseMode,
+      defenseTestEnvironment: srv.app.config.defenseTestEnvironment,
+      defenseAllowedEmails: srv.app.config.defenseAllowedEmails,
+    };
+    const id = Number(db.prepare(
+      `INSERT INTO appointments
+       (reference, patient_id, dentist_id, service_id, date, start_time, end_time, status, source)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'confirmed', 'walk_in')`,
+    ).run("SC-FUTUREDEFENSE", patientId, elena, svc30, "2026-12-30", "09:00", "10:00").lastInsertRowid);
+
+    try {
+      srv.app.config.clock = () => new Date("2026-12-01T04:00:00.000Z");
+      srv.app.config.defenseMode = true;
+      srv.app.config.defenseTestEnvironment = true;
+      srv.app.config.defenseAllowedEmails = [patientEmail];
+
+      const completed = await api("PATCH", `/api/appointments/${id}/status`, {
+        token: admin,
+        body: { status: "completed" },
+      });
+
+      assert.equal(errCode(completed), "too_early");
+      assert.equal(db.prepare("SELECT status FROM appointments WHERE id = ?").get(id).status, "confirmed");
+    } finally {
+      Object.assign(srv.app.config, originalConfig);
+    }
+  });
+
   test("orthodontic and braces services are restricted to Doc Petil", async () => {
     const service = (await api("GET", "/api/services")).body.items.find((item) => /braces/i.test(item.name));
     const dentists = (await api("GET", "/api/dentists")).body.items;
@@ -1268,6 +1468,11 @@ describe("booking flow", { concurrency: false }, () => {
       });
       assert.equal(completed.status, 200, JSON.stringify(completed.body));
       assert.equal(completed.body.status, "completed");
+      const completedEmail = notifications.find((message) =>
+        message.template === "appointment_completed" && message.appointmentId === flowBooking.body.id);
+      assert.ok(completedEmail);
+      assert.ok(completedEmail.html.includes("Completed"));
+      assert.ok(completedEmail.text.includes(flowBooking.body.reference));
       const settlement = await api("POST", `/api/admin/appointments/${flowBooking.body.id}/settlement`, {
         token: dentist,
         body: {},
@@ -1333,13 +1538,18 @@ describe("booking flow", { concurrency: false }, () => {
     assert.equal(r.status, 200, JSON.stringify(r.body));
     assert.equal(r.body.startTime, "14:00");
     assert.equal(r.body.status, "pending");
-    assert.ok(notifications.some((message) => message.subject === "Appointment rescheduled"));
+    const rescheduledEmail = notifications.find((message) =>
+      message.template === "appointment_rescheduled" && message.appointmentId === apptId);
+    assert.ok(rescheduledEmail);
+    assert.match(rescheduledEmail.subject, /^Appointment rescheduled · /);
+    assert.match(rescheduledEmail.text, /Previous date and time:/);
     const freed = await api("GET", `/api/dentists/${elena}/availability?date=${date}&serviceId=${svc30}`);
     assert.equal(freed.body.slots.find((s) => s.startTime === "10:00").available, true);
 
     const c = await api("PATCH", `/api/appointments/${apptId}/status`, { token: maria, body: { status: "cancelled", reason: "Conflict at work" } });
     assert.equal(c.body.status, "cancelled");
-    assert.ok(notifications.some((message) => message.subject === "Appointment cancelled"));
+    assert.ok(notifications.some((message) =>
+      message.template === "appointment_cancelled" && message.appointmentId === apptId));
     assert.equal(c.body.cancellation.refundStatus, "succeeded");
     assert.equal(srv.app.db.prepare("SELECT status FROM appointment_payments WHERE appointment_id = ?").get(apptId).status, "refunded");
     assert.equal((await api("PATCH", `/api/appointments/${apptId}/status`, { token: maria, body: { status: "cancelled" } })).status, 409);
@@ -1698,6 +1908,109 @@ describe("queue removal", () => {
 });
 
 describe("admin analytics & ledger", () => {
+  test("diagnostic cards share clinic-wide date scope and visit-date demographics", async () => {
+    const admin = await demo("admin");
+    const { db } = srv.app;
+    const dentistId = db.prepare("SELECT id FROM dentists WHERE active = 1 ORDER BY id LIMIT 1").get().id;
+    const service = db.prepare("SELECT id, price_php FROM services ORDER BY id LIMIT 1").get();
+    const registeredUserId = Number(db.prepare(
+      "INSERT INTO users (role, email, password_hash, full_name) VALUES ('patient', ?, 'test-hash', ?)",
+    ).run("analytics-registered@example.test", "Analytics Registered").lastInsertRowid);
+    const registeredPatientId = Number(db.prepare(
+      `INSERT INTO patients (user_id, code, full_name, birth_date, sex, is_demo)
+       VALUES (?, 'SC-ANREG01', 'Analytics Registered', '1990-04-01', 'female', 0)`,
+    ).run(registeredUserId).lastInsertRowid);
+    const walkInPatientId = Number(db.prepare(
+      `INSERT INTO patients (code, full_name, birth_date, sex, is_demo)
+       VALUES ('SC-ANWALK1', 'Analytics Walk-in', '2000-02-01', 'male', 0)`,
+    ).run().lastInsertRowid);
+    const date = "2015-03-01";
+    const statuses = ["pending", "confirmed", "cancelled", "completed", "declined", "no_show"];
+    const insertAppointment = db.prepare(
+      `INSERT INTO appointments
+       (reference, patient_id, dentist_id, service_id, date, start_time, end_time, status, source)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    statuses.forEach((status, index) => {
+      const patientId = index < 3 ? registeredPatientId : walkInPatientId;
+      const hour = String(8 + index).padStart(2, "0");
+      insertAppointment.run(
+        `SC-ANDIAG${index + 1}`,
+        patientId,
+        dentistId,
+        service.id,
+        date,
+        `${hour}:00`,
+        `${String(9 + index).padStart(2, "0")}:00`,
+        status,
+        index < 3 ? "online_portal" : "walk_in",
+      );
+    });
+    insertAppointment.run(
+      "SC-ANDIAGX",
+      registeredPatientId,
+      dentistId,
+      service.id,
+      "2015-02-28",
+      "08:00",
+      "09:00",
+      "completed",
+      "walk_in",
+    );
+
+    const response = await api(
+      "GET",
+      `/api/admin/insights?from=${date}&to=${date}&revenueMonth=2015-03&revenueStatus=all`,
+      { token: admin },
+    );
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    assert.deepEqual(response.body.diagnosticScope, {
+      appointmentStatus: "all",
+      dentistId: null,
+    });
+    assert.equal(response.body.kpis.appointments, statuses.length);
+    assert.equal(response.body.servicePerformance.reduce((sum, item) => sum + item.bookings, 0), statuses.length);
+    assert.equal(response.body.servicePerformance.reduce(
+      (sum, item) => sum + Object.values(item.statusCounts).reduce((count, value) => count + value, 0),
+      0,
+    ), statuses.length);
+    assert.deepEqual(
+      Object.fromEntries(statuses.map((status) => [
+        status,
+        response.body.servicePerformance[0].statusCounts[status === "no_show" ? "noShow" : status],
+      ])),
+      Object.fromEntries(statuses.map((status) => [status, 1])),
+    );
+    assert.equal(response.body.cancellationSlots.reduce((sum, slot) => sum + slot.total, 0), statuses.length);
+    assert.equal(response.body.cancellationSlots.reduce((sum, slot) => sum + slot.cancelled, 0), 1);
+    assert.equal(response.body.demographics.reduce((sum, item) => sum + item.appointments, 0), statuses.length);
+    assert.equal(response.body.demographics.find((item) => item.ageBand === "18–29" && item.sex === "female")?.appointments, 3);
+    assert.equal(response.body.demographics.find((item) => item.ageBand === "Under 18" && item.sex === "male")?.appointments, 3);
+    assert.equal(response.body.servicePerformance[0].revenuePhp, service.price_php);
+  });
+
+  test("insights summary counts appointments marked no-show in the selected range", async () => {
+    const admin = await demo("admin");
+    const date = addDays(clinicNow(tzCfg).date, 5000);
+    const { db } = srv.app;
+    const patientId = Number(db.prepare(
+      "INSERT INTO patients (code, full_name, is_demo) VALUES ('SC-NSCOUNT1', 'No-show Count Patient', 0)",
+    ).run().lastInsertRowid);
+    const dentistId = db.prepare("SELECT id FROM dentists WHERE active = 1 ORDER BY id LIMIT 1").get().id;
+    const serviceId = db.prepare("SELECT id FROM services ORDER BY id LIMIT 1").get().id;
+    const insertAppointment = db.prepare(
+      `INSERT INTO appointments (reference, patient_id, dentist_id, service_id, date, start_time, end_time, status, source)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'walk_in')`,
+    );
+    insertAppointment.run("SC-NSCNT01", patientId, dentistId, serviceId, date, "08:00", "09:00", "no_show");
+    insertAppointment.run("SC-NSCNT02", patientId, dentistId, serviceId, date, "09:00", "10:00", "no_show");
+    insertAppointment.run("SC-NSCNT03", patientId, dentistId, serviceId, date, "10:00", "11:00", "confirmed");
+
+    const response = await api("GET", `/api/admin/insights?from=${date}&to=${date}`, { token: admin });
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    assert.equal(response.body.kpis.noShowCount, 2);
+  });
+
   test("insights provide diagnostic breakdowns and labeled forecast inputs to admins only", async () => {
     const admin = await demo("admin");
     const from = addDays(clinicNow(tzCfg).date, -29);
@@ -1710,6 +2023,57 @@ describe("admin analytics & ledger", () => {
     assert.equal(response.body.paymentAudit.counterSettlementsTracked, true);
     assert.ok(typeof response.body.paymentAudit.onlineDepositExpectedPhp === "number");
     assert.equal(response.body.demandForecast.days.length, 30);
+    const forecast = response.body.demandForecast;
+    const { db } = srv.app;
+    const expectedOpenWeekdays = db.prepare(
+      `SELECT DISTINCT ds.weekday
+       FROM dentist_schedules ds
+       JOIN dentists d ON d.id = ds.dentist_id
+       JOIN users u ON u.id = d.user_id
+       WHERE d.active = 1
+       ORDER BY ds.weekday`,
+    ).all().map((row) => Number(row.weekday));
+    assert.ok(Number.isInteger(forecast.historyBookingCount));
+    assert.ok(forecast.historyBookingCount >= 0);
+    assert.equal(typeof forecast.allDaysEqual, "boolean");
+    assert.ok(forecast.changePct === null || Number.isFinite(forecast.changePct));
+    assert.deepEqual(forecast.openWeekdays, expectedOpenWeekdays);
+    assert.equal(forecast.weekdayHistory.length, 7);
+    assert.equal(
+      forecast.weekdayHistory.reduce((sum, day) => sum + day.bookingCount, 0),
+      forecast.historyBookingCount,
+    );
+    assert.equal(forecast.lowData, forecast.historyBookingCount < forecast.lowDataThreshold);
+    assert.equal(forecast.lowDataThreshold, 30);
+    assert.ok(forecast.days.every((day) =>
+      Number.isInteger(day.weekday) &&
+      typeof day.isClosed === "boolean" &&
+      Number.isFinite(day.weekdayBaseline) &&
+      day.weekdayBaseline >= 0 &&
+      (day.isClosed
+        ? day.level === "closed" && day.predictedBookings === 0
+        : ["peak", "normal", "lower"].includes(day.level)) &&
+      day.isClosed === !forecast.openWeekdays.includes(day.weekday),
+    ));
+    const forecastLevelCounts = Object.fromEntries(
+      ["peak", "normal", "lower"].map((level) => [
+        level,
+        forecast.days.filter((day) => day.level === level).length,
+      ]),
+    );
+    assert.equal(
+      forecastLevelCounts.peak + forecastLevelCounts.normal + forecastLevelCounts.lower,
+      forecast.openDayCount,
+    );
+    assert.equal(forecast.days.filter((day) => day.isClosed).length, forecast.closedDayCount);
+    assert.equal(forecast.days.filter((day) => !day.isClosed).length, forecast.openDayCount);
+    assert.equal(
+      Math.round(forecast.days.reduce((sum, day) => sum + day.predictedBookings, 0) * 10) / 10,
+      forecast.predictedTotal,
+    );
+    if (forecast.allDaysEqual) {
+      assert.ok(forecast.days.filter((day) => !day.isClosed).every((day) => day.level === "normal"));
+    }
     assert.ok(response.body.revenueProjection.month);
     assert.ok(Array.isArray(response.body.noShowRisk));
     assert.ok(Array.isArray(response.body.supplyForecast));
@@ -1718,7 +2082,6 @@ describe("admin analytics & ledger", () => {
     assert.equal((await api("GET", "/api/admin/insights", { token: patient })).status, 403);
     assert.equal((await api("GET", `/api/admin/insights?from=${to}&to=${from}`, { token: admin })).status, 422);
 
-    const { db } = srv.app;
     const patientId = Number(db.prepare(
       "INSERT INTO patients (code, full_name, is_demo) VALUES ('SC-REAL01', 'Real Analytics Patient', 0)",
     ).run().lastInsertRowid);
@@ -1737,6 +2100,539 @@ describe("admin analytics & ledger", () => {
     const audited = await api("GET", `/api/admin/insights?from=${to}&to=${to}`, { token: admin });
     assert.equal(audited.body.paymentAudit.counterBalanceSettledPhp, service.price_php);
     assert.equal(audited.body.paymentAudit.counterPayments.some((item) => item.appointmentId === appointmentId), false);
+  });
+
+  test("insights validate forecast ranges and filter demand by dentist", async () => {
+    const admin = await demo("admin");
+    const { db } = srv.app;
+    const today = clinicNow(tzCfg).date;
+    assert.equal(
+      (await api("GET", "/api/admin/insights?forecastDays=8", { token: admin })).status,
+      422,
+    );
+
+    for (const days of [7, 14, 30]) {
+      const response = await api("GET", `/api/admin/insights?forecastDays=${days}`, { token: admin });
+      assert.equal(response.status, 200, JSON.stringify(response.body));
+      assert.equal(response.body.demandForecast.days.length, days);
+      assert.equal(
+        Math.round(response.body.demandForecast.days.reduce(
+          (sum, day) => sum + day.predictedBookings,
+          0,
+        ) * 10) / 10,
+        response.body.demandForecast.predictedTotal,
+      );
+    }
+
+    const dentistIds = ["A", "B"].map((suffix) => {
+      const userId = Number(db.prepare(
+        `INSERT INTO users (role, email, password_hash, full_name, active)
+         VALUES ('dentist', ?, 'test-hash', ?, 0)`,
+      ).run(
+        `forecast-filter-${suffix.toLowerCase()}@example.test`,
+        `Forecast Filter Dentist ${suffix}`,
+      ).lastInsertRowid);
+      const dentistId = Number(db.prepare(
+        "INSERT INTO dentists (user_id, active) VALUES (?, 1)",
+      ).run(userId).lastInsertRowid);
+      db.prepare(
+        `INSERT INTO dentist_schedules (dentist_id, weekday, start_time, end_time)
+         VALUES (?, 2, '08:00', '17:00')`,
+      ).run(dentistId);
+      return dentistId;
+    });
+    const commonSchedule = { weekday: 2 };
+    const patientId = Number(db.prepare(
+      "INSERT INTO patients (code, full_name, is_demo) VALUES ('SC-FCSTFILTER1', 'Forecast Filter Test', 0)",
+    ).run().lastInsertRowid);
+    const serviceId = db.prepare("SELECT id FROM services ORDER BY id LIMIT 1").get().id;
+    let firstHistoricalDate = addDays(today, -1);
+    while (weekdayOf(firstHistoricalDate) !== commonSchedule.weekday) {
+      firstHistoricalDate = addDays(firstHistoricalDate, -1);
+    }
+    const insertAppointment = db.prepare(
+      `INSERT INTO appointments
+       (reference, patient_id, dentist_id, service_id, date, start_time, end_time, status, source)
+       VALUES (?, ?, ?, ?, ?, '08:00', '09:00', 'confirmed', 'walk_in')`,
+    );
+    for (let index = 0; index < 3; index += 1) {
+      insertAppointment.run(
+        `SC-FCSTFILTER${index + 2}`,
+        patientId,
+        index < 2 ? dentistIds[0] : dentistIds[1],
+        serviceId,
+        addDays(firstHistoricalDate, -index * 7),
+      );
+    }
+
+    const allResponse = await api("GET", "/api/admin/insights?forecastDays=30", { token: admin });
+    const filteredResponse = await api(
+      "GET",
+      `/api/admin/insights?forecastDays=30&dentistId=${dentistIds[0]}`,
+      { token: admin },
+    );
+    assert.equal(allResponse.status, 200, JSON.stringify(allResponse.body));
+    assert.equal(filteredResponse.status, 200, JSON.stringify(filteredResponse.body));
+
+    const allForecast = allResponse.body.demandForecast;
+    const filteredForecast = filteredResponse.body.demandForecast;
+    assert.equal(allForecast.dentistId, null);
+    assert.equal(filteredForecast.dentistId, dentistIds[0]);
+    assert.ok(filteredForecast.dentists.some((dentist) => dentist.id === dentistIds[0]));
+    const historyStart = addDays(today, -56);
+    const activeHistory = db.prepare(
+      `SELECT a.dentist_id
+       FROM appointments a
+       JOIN patients p ON p.id = a.patient_id
+       JOIN dentists d ON d.id = a.dentist_id
+       JOIN users u ON u.id = d.user_id
+       WHERE a.date >= ? AND a.date < ? AND p.is_demo = 0
+         AND a.status != 'cancelled' AND d.active = 1`,
+    ).all(historyStart, today);
+    const expectedHistoryCount = (dentistId) => activeHistory.filter(
+      (appointment) => dentistId === null || appointment.dentist_id === dentistId,
+    ).length;
+    assert.equal(allForecast.historyBookingCount, expectedHistoryCount(null));
+    assert.equal(filteredForecast.historyBookingCount, expectedHistoryCount(dentistIds[0]));
+    assert.ok(allForecast.historyBookingCount > filteredForecast.historyBookingCount);
+    assert.notEqual(allForecast.predictedTotal, filteredForecast.predictedTotal);
+    assert.equal(
+      allForecast.weekdayHistory.reduce((sum, day) => sum + day.bookingCount, 0),
+      allForecast.historyBookingCount,
+    );
+    assert.equal(
+      filteredForecast.weekdayHistory.reduce((sum, day) => sum + day.bookingCount, 0),
+      filteredForecast.historyBookingCount,
+    );
+    const expectedDentistWeekdays = db.prepare(
+      `SELECT DISTINCT ds.weekday
+       FROM dentist_schedules ds
+       JOIN dentists d ON d.id = ds.dentist_id
+       JOIN users u ON u.id = d.user_id
+       WHERE ds.dentist_id = ? AND d.active = 1
+       ORDER BY ds.weekday`,
+    ).all(dentistIds[0]).map((row) => Number(row.weekday));
+    assert.deepEqual(filteredForecast.openWeekdays, expectedDentistWeekdays);
+    assert.equal(
+      Math.round(filteredForecast.days.reduce((sum, day) => sum + day.predictedBookings, 0) * 10) / 10,
+      filteredForecast.predictedTotal,
+    );
+    assert.equal(
+      Math.round(allForecast.days.reduce((sum, day) => sum + day.predictedBookings, 0) * 10) / 10,
+      allForecast.predictedTotal,
+    );
+    const allOpenDays = allForecast.days.filter((day) => !day.isClosed);
+    const allValuesEqual = new Set(allOpenDays.map((day) => day.predictedBookings)).size <= 1;
+    const expectedBusiest = allValuesEqual
+      ? null
+      : [...allOpenDays].sort((a, b) =>
+        b.predictedBookings - a.predictedBookings || a.date.localeCompare(b.date),
+      )[0];
+    assert.equal(allForecast.summary.busiest?.date ?? null, expectedBusiest?.date ?? null);
+    if (expectedBusiest) {
+      assert.equal(
+        allForecast.summary.busiest.additionalDays,
+        allOpenDays.filter((day) => day.predictedBookings === expectedBusiest.predictedBookings).length - 1,
+      );
+    }
+    assert.equal((await api("GET", "/api/admin/insights?forecastDays=7", { token: await demo("patient") })).status, 403);
+  });
+
+  test("admin forecast uses active dentist profiles for options, schedules, and baselines", async () => {
+    const admin = await demo("admin");
+    const { db } = srv.app;
+    const today = clinicNow(tzCfg).date;
+    const existingOpenWeekdays = db.prepare(
+      `SELECT DISTINCT ds.weekday
+       FROM dentist_schedules ds
+       JOIN dentists d ON d.id = ds.dentist_id
+       JOIN users u ON u.id = d.user_id
+       WHERE d.active = 1`,
+    ).all().map((row) => Number(row.weekday));
+    const inactiveOnlyWeekday = Array.from({ length: 7 }, (_, weekday) => weekday)
+      .find((weekday) => !existingOpenWeekdays.includes(weekday));
+    assert.notEqual(inactiveOnlyWeekday, undefined, "test seed should have a weekday without an active schedule");
+
+    function addDirectoryDentist(name, email, userActive, dentistActive) {
+      const userId = Number(db.prepare(
+        `INSERT INTO users (role, email, password_hash, full_name, active)
+         VALUES ('dentist', ?, 'test-hash', ?, ?)`,
+      ).run(email, name, userActive).lastInsertRowid);
+      return Number(db.prepare(
+        "INSERT INTO dentists (user_id, active) VALUES (?, ?)",
+      ).run(userId, dentistActive).lastInsertRowid);
+    }
+
+    const activeWithoutSchedule = addDirectoryDentist(
+      "Active Directory Dentist",
+      "active-directory-forecast@example.test",
+      0,
+      1,
+    );
+    const activeWithSchedule = addDirectoryDentist(
+      "Active Scheduled Dentist",
+      "active-scheduled-forecast@example.test",
+      0,
+      1,
+    );
+    const inactiveDentist = addDirectoryDentist(
+      "Inactive Forecast Dentist",
+      "inactive-forecast@example.test",
+      1,
+      0,
+    );
+    const clinicAdminDentist = db.prepare(
+      `SELECT d.id
+       FROM dentists d JOIN users u ON u.id = d.user_id
+       WHERE d.active = 1 AND u.role = 'admin'
+       ORDER BY d.id LIMIT 1`,
+    ).get();
+    assert.ok(clinicAdminDentist, "test seed should have an active clinic administrator profile");
+    db.prepare(
+      `INSERT INTO dentist_schedules (dentist_id, weekday, start_time, end_time)
+       VALUES (?, ?, '08:00', '17:00')`,
+    ).run(activeWithSchedule, existingOpenWeekdays[0]);
+    db.prepare(
+      `INSERT INTO dentist_schedules (dentist_id, weekday, start_time, end_time)
+       VALUES (?, ?, '08:00', '17:00')`,
+    ).run(inactiveDentist, inactiveOnlyWeekday);
+
+    const patientId = Number(db.prepare(
+      "INSERT INTO patients (code, full_name, is_demo) VALUES ('SC-FCSTACTIVE1', 'Active Forecast Test', 0)",
+    ).run().lastInsertRowid);
+    const serviceId = db.prepare("SELECT id FROM services ORDER BY id LIMIT 1").get().id;
+    let activeAppointmentDate = addDays(today, -1);
+    while (weekdayOf(activeAppointmentDate) !== existingOpenWeekdays[0]) {
+      activeAppointmentDate = addDays(activeAppointmentDate, -1);
+    }
+    let inactiveAppointmentDate = addDays(today, -1);
+    while (weekdayOf(inactiveAppointmentDate) !== inactiveOnlyWeekday) {
+      inactiveAppointmentDate = addDays(inactiveAppointmentDate, -1);
+    }
+    const insertAppointment = db.prepare(
+      `INSERT INTO appointments
+       (reference, patient_id, dentist_id, service_id, date, start_time, end_time, status, source)
+       VALUES (?, ?, ?, ?, ?, '08:00', '09:00', 'confirmed', 'walk_in')`,
+    );
+    insertAppointment.run(
+      "SC-FCSTACTIVE2",
+      patientId,
+      activeWithSchedule,
+      serviceId,
+      activeAppointmentDate,
+    );
+    insertAppointment.run(
+      "SC-FCSTACTIVE4",
+      patientId,
+      activeWithoutSchedule,
+      serviceId,
+      activeAppointmentDate,
+    );
+    insertAppointment.run(
+      "SC-FCSTACTIVE3",
+      patientId,
+      inactiveDentist,
+      serviceId,
+      inactiveAppointmentDate,
+    );
+    insertAppointment.run(
+      "SC-FCSTACTIVE5",
+      patientId,
+      clinicAdminDentist.id,
+      serviceId,
+      activeAppointmentDate,
+    );
+
+    const response = await api("GET", "/api/admin/insights?forecastDays=30", { token: admin });
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    const forecast = response.body.demandForecast;
+    const expectedDentists = db.prepare(
+      `SELECT d.id, u.full_name AS name
+       FROM dentists d JOIN users u ON u.id = d.user_id
+       WHERE d.active = 1
+       ORDER BY u.full_name, d.id`,
+    ).all().map((dentist) => ({ id: Number(dentist.id), name: dentist.name }));
+    assert.deepEqual(forecast.dentists, expectedDentists);
+    assert.ok(
+      forecast.dentists.some((dentist) => dentist.id === clinicAdminDentist.id),
+      "active dentist profiles linked to admin accounts should appear in forecast options",
+    );
+    assert.ok(forecast.dentists.some((dentist) => dentist.id === activeWithoutSchedule));
+    assert.ok(forecast.dentists.some((dentist) => dentist.id === activeWithSchedule));
+    assert.ok(forecast.dentists.every(
+      (dentist) => dentist.id !== inactiveDentist,
+    ));
+    const rejectedDentist = await api(
+      "GET",
+      `/api/admin/insights?dentistId=${inactiveDentist}`,
+      { token: admin },
+    );
+    assert.equal(rejectedDentist.status, 404);
+
+    const expectedOpenWeekdays = db.prepare(
+      `SELECT DISTINCT ds.weekday
+       FROM dentist_schedules ds JOIN dentists d ON d.id = ds.dentist_id
+      JOIN users u ON u.id = d.user_id
+      WHERE d.active = 1
+       ORDER BY ds.weekday`,
+    ).all().map((row) => Number(row.weekday));
+    assert.deepEqual(forecast.openWeekdays, expectedOpenWeekdays);
+    assert.ok(!forecast.openWeekdays.includes(inactiveOnlyWeekday));
+    assert.equal(forecast.days.filter((day) => day.isClosed).length, forecast.closedDayCount);
+    assert.ok(forecast.days.every(
+      (day) => day.isClosed === !expectedOpenWeekdays.includes(day.weekday),
+    ));
+
+    const historyStart = addDays(today, -56);
+    const activeHistory = db.prepare(
+      `SELECT a.date, a.dentist_id
+       FROM appointments a
+       JOIN patients p ON p.id = a.patient_id
+       JOIN dentists d ON d.id = a.dentist_id
+       JOIN users u ON u.id = d.user_id
+       WHERE a.date >= ? AND a.date < ? AND p.is_demo = 0
+         AND a.status != 'cancelled' AND d.active = 1`,
+    ).all(historyStart, today);
+    assert.equal(forecast.historyBookingCount, activeHistory.length);
+    for (const day of forecast.weekdayHistory) {
+      assert.equal(
+        day.bookingCount,
+        activeHistory.filter((appointment) => weekdayOf(appointment.date) === day.weekday).length,
+      );
+    }
+
+    const selected = await api(
+      "GET",
+      `/api/admin/insights?forecastDays=30&dentistId=${activeWithSchedule}`,
+      { token: admin },
+    );
+    assert.equal(selected.status, 200, JSON.stringify(selected.body));
+    assert.equal(
+      selected.body.demandForecast.historyBookingCount,
+      activeHistory.filter((appointment) => appointment.dentist_id === activeWithSchedule).length,
+    );
+    assert.ok(selected.body.demandForecast.historyBookingCount < forecast.historyBookingCount);
+    assert.notEqual(selected.body.demandForecast.predictedTotal, forecast.predictedTotal);
+    assert.deepEqual(selected.body.demandForecast.openWeekdays, [existingOpenWeekdays[0]]);
+    assert.equal(
+      Math.round(selected.body.demandForecast.days.reduce(
+        (sum, day) => sum + day.predictedBookings,
+        0,
+      ) * 10) / 10,
+      selected.body.demandForecast.predictedTotal,
+    );
+
+    const noSchedule = await api(
+      "GET",
+      `/api/admin/insights?forecastDays=30&dentistId=${activeWithoutSchedule}`,
+      { token: admin },
+    );
+    assert.equal(noSchedule.status, 200, JSON.stringify(noSchedule.body));
+    assert.equal(noSchedule.body.demandForecast.openDayCount, 0);
+    assert.equal(noSchedule.body.demandForecast.historyBookingCount, 1);
+    assert.ok(noSchedule.body.demandForecast.days.every((day) => day.isClosed));
+
+    const selectedClinicAdmin = await api(
+      "GET",
+      `/api/admin/insights?forecastDays=30&dentistId=${clinicAdminDentist.id}`,
+      { token: admin },
+    );
+    assert.equal(selectedClinicAdmin.status, 200, JSON.stringify(selectedClinicAdmin.body));
+    assert.equal(selectedClinicAdmin.body.demandForecast.historyBookingCount, 1);
+    const clinicAdminWeekdays = db.prepare(
+      "SELECT DISTINCT weekday FROM dentist_schedules WHERE dentist_id = ? ORDER BY weekday",
+    ).all(clinicAdminDentist.id).map((row) => Number(row.weekday));
+    assert.deepEqual(selectedClinicAdmin.body.demandForecast.openWeekdays, clinicAdminWeekdays);
+  });
+
+  test("revenue projection filters by month and status and matches the audit deposit scope", async () => {
+    const admin = await demo("admin");
+    const { db } = srv.app;
+    const patientId = Number(db.prepare(
+      "INSERT INTO patients (code, full_name, is_demo) VALUES ('SC-RVPROJ1', 'Revenue Projection Test', 0)",
+    ).run().lastInsertRowid);
+    const dentistId = db.prepare(
+      `SELECT d.id FROM dentists d JOIN users u ON u.id = d.user_id
+       WHERE d.active = 1 AND u.role = 'dentist' ORDER BY d.id LIMIT 1`,
+    ).get().id;
+    const service = db.prepare("SELECT id, price_php FROM services WHERE price_php > 0 ORDER BY id LIMIT 1").get();
+    const expectedDepositCentavos = service.price_php * 50;
+
+    function booking(reference, status, date) {
+      const appointmentId = Number(db.prepare(
+        `INSERT INTO appointments
+         (reference, patient_id, dentist_id, service_id, date, start_time, end_time, status, source)
+         VALUES (?, ?, ?, ?, ?, '08:00', '09:00', ?, 'online_portal')`,
+      ).run(reference, patientId, dentistId, service.id, date, status).lastInsertRowid);
+      const checkoutId = `checkout-${reference}`;
+      db.prepare(
+        `INSERT INTO appointment_payments
+         (appointment_id, provider_checkout_id, checkout_url, amount_centavos, status)
+         VALUES (?, ?, ?, ?, 'paid')`,
+      ).run(appointmentId, checkoutId, `https://example.test/${reference}`, expectedDepositCentavos);
+      db.prepare(
+        `INSERT INTO payment_transactions
+         (appointment_id, provider_checkout_id, provider_payment_id, amount_paid_centavos, status)
+         VALUES (?, ?, ?, ?, 'paid')`,
+      ).run(appointmentId, checkoutId, `payment-${reference}`, expectedDepositCentavos);
+    }
+
+    booking("SC-RVPROJ2", "confirmed", "2097-04-10");
+    booking("SC-RVPROJ3", "completed", "2097-04-11");
+    booking("SC-RVPROJ4", "confirmed", "2097-03-10");
+    booking("SC-RVPROJ5", "confirmed", "2097-03-20");
+
+    const response = await api(
+      "GET",
+      "/api/admin/insights?from=2026-11-30&to=2026-11-30&revenueMonth=2097-04&revenueStatus=all",
+      { token: admin },
+    );
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    const projection = response.body.revenueProjection;
+    assert.equal(projection.month, "2097-04");
+    assert.equal(projection.status, "all");
+    assert.equal(projection.projectedRevenueCentavos, service.price_php * 200);
+    assert.equal(projection.confirmedDepositsCentavos, expectedDepositCentavos * 2);
+    assert.equal(projection.clinicBalanceExpectedCentavos, service.price_php * 200 - expectedDepositCentavos * 2);
+    assert.equal(response.body.paymentAudit.depositsReceivedCentavos, projection.confirmedDepositsCentavos);
+    assert.equal(response.body.paymentAudit.revenueMonth, projection.month);
+    assert.equal(response.body.paymentAudit.revenueStatus, projection.status);
+    assert.equal(projection.previousMonthRevenueCentavos, service.price_php * 200);
+    assert.equal(projection.projectedRevenueCentavos,
+      projection.confirmedDepositsCentavos + projection.clinicBalanceExpectedCentavos);
+
+    const confirmed = await api(
+      "GET",
+      "/api/admin/insights?revenueMonth=2097-04&revenueStatus=confirmed",
+      { token: admin },
+    );
+    assert.equal(confirmed.status, 200, JSON.stringify(confirmed.body));
+    assert.equal(confirmed.body.revenueProjection.projectedRevenueCentavos, service.price_php * 100);
+    assert.equal(confirmed.body.revenueProjection.previousMonthRevenueCentavos, service.price_php * 200);
+    assert.equal(confirmed.body.revenueProjection.revenueChangeCentavos, -service.price_php * 100);
+    assert.equal(confirmed.body.revenueProjection.revenueChangePct, -50);
+    assert.equal(
+      confirmed.body.paymentAudit.depositsReceivedCentavos,
+      confirmed.body.revenueProjection.confirmedDepositsCentavos,
+    );
+    const completed = await api(
+      "GET",
+      "/api/admin/insights?revenueMonth=2097-04&revenueStatus=completed",
+      { token: admin },
+    );
+    assert.equal(completed.status, 200, JSON.stringify(completed.body));
+    assert.equal(completed.body.revenueProjection.projectedRevenueCentavos, service.price_php * 100);
+    assert.equal(
+      completed.body.paymentAudit.depositsReceivedCentavos,
+      completed.body.revenueProjection.confirmedDepositsCentavos,
+    );
+
+    assert.equal(
+      (await api("GET", "/api/admin/insights?revenueMonth=2097-13", { token: admin })).status,
+      422,
+    );
+    assert.equal(
+      (await api("GET", "/api/admin/insights?revenueMonth=2097-04&revenueStatus=cancelled", { token: admin })).status,
+      422,
+    );
+    assert.equal(
+      (await api("GET", "/api/admin/insights?revenueMonth=2097-04", { token: await demo("patient") })).status,
+      403,
+    );
+  });
+
+  test("online deposit audit reconciles non-cancelled bookings using recorded payment statuses", async () => {
+    const admin = await demo("admin");
+    const date = "2098-04-15";
+    const { db } = srv.app;
+    const patientId = Number(db.prepare(
+      "INSERT INTO patients (code, full_name, is_demo) VALUES ('SC-RCNAUDIT1', 'Reconciliation Test', 0)",
+    ).run().lastInsertRowid);
+    const dentistId = db.prepare("SELECT id FROM dentists WHERE active = 1 ORDER BY id LIMIT 1").get().id;
+    const service = db.prepare("SELECT id, price_php FROM services WHERE price_php > 0 ORDER BY id LIMIT 1").get();
+    const expectedDepositCentavos = service.price_php * 50;
+
+    function booking(reference, status, paymentStatus = null, appointmentDate = date) {
+      const appointmentId = Number(db.prepare(
+        `INSERT INTO appointments (reference, patient_id, dentist_id, service_id, date, start_time, end_time, status, source)
+         VALUES (?, ?, ?, ?, ?, '08:00', '09:00', ?, 'online_portal')`,
+      ).run(reference, patientId, dentistId, service.id, appointmentDate, status).lastInsertRowid);
+      if (paymentStatus) {
+        const checkoutId = `checkout-${reference}`;
+        db.prepare(
+          `INSERT INTO appointment_payments (appointment_id, provider_checkout_id, checkout_url, amount_centavos, status)
+           VALUES (?, ?, ?, ?, ?)`,
+        ).run(appointmentId, checkoutId, `https://example.test/${reference}`, expectedDepositCentavos, paymentStatus);
+        if (paymentStatus === "paid") {
+          db.prepare(
+            `INSERT INTO payment_transactions
+             (appointment_id, provider_checkout_id, provider_payment_id, amount_paid_centavos, status)
+             VALUES (?, ?, ?, ?, 'paid')`,
+          ).run(appointmentId, checkoutId, `payment-${reference}`, expectedDepositCentavos);
+        }
+      }
+      return appointmentId;
+    }
+
+    const completedPaidId = booking("SC-RCNAUDIT2", "completed", "paid");
+    booking("SC-RCNAUDIT3", "confirmed", "paid");
+    booking("SC-RCNAUDIT4", "confirmed", "pending");
+    booking("SC-RCNAUDIT5", "confirmed");
+    booking("SC-RCNAUDIT6", "confirmed", "failed");
+    booking("SC-RCNAUDIT7", "completed");
+    booking("SC-RCNAUDIT8", "cancelled", "paid");
+
+    const settlement = await api("POST", `/api/admin/appointments/${completedPaidId}/settlement`, { token: admin, body: {} });
+    assert.equal(settlement.status, 200, JSON.stringify(settlement.body));
+
+    const response = await api(
+      "GET",
+      `/api/admin/insights?from=${date}&to=${date}&revenueMonth=2098-04&revenueStatus=all`,
+      { token: admin },
+    );
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    const audit = response.body.paymentAudit;
+    assert.equal(audit.onlineBookings, 6);
+    assert.equal(audit.onlineBookingsIncludingCancelled, 7);
+    assert.equal(audit.onlineBookingValueCentavos, service.price_php * 600);
+    assert.equal(audit.onlineDepositExpectedCentavos, service.price_php * 300);
+    assert.equal(audit.depositsReceivedCentavos, expectedDepositCentavos * 2);
+    assert.equal(audit.depositNotRecordedCentavos, expectedDepositCentavos * 4);
+    assert.equal(audit.counterBalanceRecordedCentavos, expectedDepositCentavos);
+    assert.equal(audit.upcomingBalanceCentavos, expectedDepositCentavos * 4);
+    assert.equal(audit.completedUnrecordedCentavos, expectedDepositCentavos);
+    assert.equal(audit.completedUnrecordedCount, 1);
+    assert.deepEqual(
+      [audit.onlineDepositsPaid, audit.onlineDepositsPendingForChart, audit.onlineDepositsOther, audit.onlineDepositsNoStatus],
+      [2, 1, 1, 2],
+    );
+    assert.equal(audit.cancelledPaidDepositBookings, 1);
+    assert.equal(audit.cancelledPaidDepositsCentavos, expectedDepositCentavos);
+    assert.equal(audit.reconciliationMismatch, false);
+
+    const empty = await api(
+      "GET",
+      "/api/admin/insights?from=2098-05-01&to=2098-05-31&revenueMonth=2098-05&revenueStatus=all",
+      { token: admin },
+    );
+    assert.equal(empty.status, 200);
+    assert.equal(empty.body.paymentAudit.onlineBookings, 0);
+    assert.ok(Number.isFinite(empty.body.paymentAudit.onlineBookingValueCentavos));
+    assert.ok(Number.isFinite(empty.body.paymentAudit.reconciliationDifferenceCentavos));
+
+    const overRecordedId = booking("SC-RCNAUDIT9", "completed", "paid", "2098-06-17");
+    const overRecordedSettlement = await api("POST", `/api/admin/appointments/${overRecordedId}/settlement`, { token: admin, body: {} });
+    assert.equal(overRecordedSettlement.status, 200);
+    db.prepare("UPDATE appointment_counter_payments SET amount_centavos = ? WHERE appointment_id = ?")
+      .run(expectedDepositCentavos + 1, overRecordedId);
+    const mismatch = await api(
+      "GET",
+      "/api/admin/insights?from=2098-06-17&to=2098-06-17&revenueMonth=2098-06&revenueStatus=all",
+      { token: admin },
+    );
+    assert.equal(mismatch.status, 200);
+    assert.equal(mismatch.body.paymentAudit.completedUnrecordedCentavos, -1);
+    assert.equal(mismatch.body.paymentAudit.reconciliationMismatch, true);
   });
 
   test("analytics aggregate appointments", async () => {

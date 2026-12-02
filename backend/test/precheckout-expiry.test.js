@@ -4,6 +4,7 @@ import { createApp } from "../src/app.js";
 import { assertSlotBookable, getDaySlots } from "../src/services/scheduling.js";
 import { addDays, clinicNow, weekdayOf } from "../src/lib/time.js";
 
+const delivered = [];
 const app = createApp({
   dbPath: ":memory:",
   seedOnStart: true,
@@ -15,14 +16,14 @@ const app = createApp({
   bootstrapAdminPassword: "BootstrapAdmin123!",
   payMongoSecretKey: "",
   payMongoWebhookSecret: "whsec_mock",
-  notificationProvider: () => {},
+  notificationProvider: (message) => delivered.push(message),
 });
 
 after(async () => {
   await app.close();
 });
 
-test("releases stale pre-checkout bookings after the slot hold window", () => {
+test("releases stale pre-checkout bookings after the slot hold window and emails cancellation", async () => {
   const db = app.app.db;
   const patientId = db.prepare("SELECT id FROM patients WHERE code = 'SC-98214'").get().id;
   const dentistId = db.prepare("SELECT d.id FROM dentists d JOIN users u ON u.id = d.user_id WHERE u.full_name LIKE '%Elena%'").get().id;
@@ -38,6 +39,12 @@ test("releases stale pre-checkout bookings after the slot hold window", () => {
   const appointment = db.prepare("SELECT status, status_reason FROM appointments WHERE id = ?").get(appointmentId);
   assert.equal(appointment.status, "cancelled");
   assert.equal(appointment.status_reason, "payment_timeout");
+  await new Promise((resolve) => setImmediate(resolve));
+  const email = delivered.find((message) =>
+    message.template === "appointment_cancelled" && message.appointmentId === appointmentId);
+  assert.ok(email);
+  assert.match(email.subject, /^Appointment cancelled · SC-PRECHECKOUT$/);
+  assert.match(email.text, /Date:/);
 });
 
 test("availability releases stale pre-checkout bookings before the lifecycle timer runs", () => {

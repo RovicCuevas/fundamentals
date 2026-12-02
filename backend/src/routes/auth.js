@@ -1,3 +1,4 @@
+import { createHmac, randomInt, timingSafeEqual } from "node:crypto";
 import { COOKIE_NAME } from "../config.js";
 import { tx } from "../db.js";
 import { HttpError, unauthorized } from "../lib/errors.js";
@@ -19,9 +20,27 @@ const PASSWORD_PAIR_MAX_FAILURES = 10;
 const PASSWORD_IP_MAX_FAILURES = 30;
 const FACE_IP_MAX_FAILURES = 10;
 const MAX_PROFILE_IMAGE_BYTES = 5 * 1024 * 1024;
+const PASSWORD_RESET_OTP_TTL_MINUTES = 10;
+const PASSWORD_RESET_OTP_MAX_ATTEMPTS = 5;
+const PASSWORD_RESET_OTP_COOLDOWN_MS = 60_000;
+const PASSWORD_RESET_RESPONSE = { message: "If the email is registered, an OTP has been sent." };
 
 function utcAfter(minutes) {
   return new Date(Date.now() + minutes * 60_000).toISOString().slice(0, 19).replace("T", " ");
+}
+
+function utcTimestamp(timestamp = Date.now()) {
+  return new Date(timestamp).toISOString().slice(0, 19).replace("T", " ");
+}
+
+function hashPasswordResetOtp(otp, secret) {
+  return createHmac("sha256", secret).update(`password-reset-otp:${otp}`).digest("hex");
+}
+
+function matchesPasswordResetOtp(storedHash, submittedHash) {
+  const stored = Buffer.from(storedHash, "hex");
+  const submitted = Buffer.from(submittedHash, "hex");
+  return stored.length === submitted.length && timingSafeEqual(stored, submitted);
 }
 
 const TITLES = { patient: "Patient", clerk: "Clinic Assistant", dentist: "Attending Dentist", admin: "Dentist & Clinic Administrator" };
@@ -356,40 +375,172 @@ export default function register(router, app) {
 
   router.post("/api/auth/forgot-password", async (ctx) => {
     const { email } = parse(ctx.body, { email: { type: "email", required: true } });
-    const key = `password-reset|${clientIp(ctx.req, ctx.config.trustProxy)}|${email}`;
-    if (!app.passwordResetLimiter.take(key)) {
+    const ip = clientIp(ctx.req, ctx.config.trustProxy);
+    const emailAllowed = app.passwordResetLimiter.take(`password-reset|email|${email}`);
+    const ipAllowed = app.passwordResetIpLimiter.take(`password-reset|ip|${ip}`);
+    if (!emailAllowed || !ipAllowed) {
       throw new HttpError(429, "too_many_attempts", "Too many password reset attempts. Try again later.");
     }
+
+    const now = utcTimestamp();
+    ctx.db.prepare("DELETE FROM password_reset_tokens WHERE expires_at <= ? OR used_at IS NOT NULL").run(now);
+    ctx.db.prepare(
+      `DELETE FROM password_reset_otps
+       WHERE (expires_at <= ? OR used_at IS NOT NULL)
+         AND NOT EXISTS (
+           SELECT 1 FROM password_reset_tokens
+           WHERE password_reset_tokens.otp_id = password_reset_otps.id
+             AND password_reset_tokens.used_at IS NULL
+             AND password_reset_tokens.expires_at > ?
+         )`,
+    ).run(now, now);
     const user = ctx.db.prepare("SELECT id, email FROM users WHERE email = ? AND active = 1").get(email);
     if (user) {
-      const token = randomToken();
-      ctx.db.prepare("UPDATE password_reset_tokens SET used_at = datetime('now') WHERE user_id = ? AND used_at IS NULL").run(user.id);
-      ctx.db.prepare(
-        "INSERT INTO password_reset_tokens (user_id, token_hash, expires_at) VALUES (?, ?, ?)",
-      ).run(user.id, hashToken(token), utcAfter(30));
-      await app.notifier.send({
-        userId: user.id,
-        template: "password_reset",
-        dedupeKey: `user:${user.id}:password_reset:${hashToken(token)}`,
-        data: { resetUrl: `${ctx.config.frontendUrl}/reset-password?token=${encodeURIComponent(token)}` },
+      const cooldownCutoff = utcTimestamp(Date.now() - PASSWORD_RESET_OTP_COOLDOWN_MS);
+      const otp = randomInt(0, 1_000_000).toString().padStart(6, "0");
+      const otpHash = hashPasswordResetOtp(otp, ctx.config.jwtSecret);
+      const expiresAt = utcAfter(PASSWORD_RESET_OTP_TTL_MINUTES);
+      const createdAt = utcTimestamp();
+      const shouldSend = tx(ctx.db, () => {
+        const recent = ctx.db.prepare(
+          "SELECT 1 FROM password_reset_otps WHERE email = ? AND created_at > ? LIMIT 1",
+        ).get(email, cooldownCutoff);
+        if (recent) return false;
+
+        ctx.db.prepare(
+          "UPDATE password_reset_otps SET used_at = ? WHERE user_id = ? AND used_at IS NULL",
+        ).run(createdAt, user.id);
+        ctx.db.prepare(
+          "UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL",
+        ).run(createdAt, user.id);
+        ctx.db.prepare(
+          `INSERT INTO password_reset_otps
+           (user_id, email, otp_hash, expires_at, attempt_count, created_at)
+           VALUES (?, ?, ?, ?, 0, ?)`,
+        ).run(user.id, email, otpHash, expiresAt, createdAt);
+        return true;
       });
+
+      if (shouldSend) {
+        let delivered = false;
+        try {
+          delivered = await app.notifier.send({
+            userId: user.id,
+            template: "password_reset_otp",
+            dedupeKey: `user:${user.id}:password_reset_otp:${randomToken()}`,
+            data: {
+              otp,
+              expiresAt: `${expiresAt} UTC`,
+            },
+          });
+        } catch {
+          // Keep the response uniform without logging the email body or OTP.
+        }
+        if (!delivered) {
+          ctx.db.prepare(
+            "UPDATE password_reset_otps SET used_at = ? WHERE user_id = ? AND otp_hash = ? AND used_at IS NULL",
+          ).run(utcTimestamp(), user.id, otpHash);
+          console.error("Could not send password reset OTP email", {
+            userId: user.id,
+            template: "password_reset_otp",
+          });
+        }
+      }
     }
-    return { message: "If an account exists for that email, password reset instructions have been sent." };
+    return PASSWORD_RESET_RESPONSE;
+  });
+
+  router.post("/api/auth/verify-otp", (ctx) => {
+    const data = parse(ctx.body, {
+      email: { type: "email", required: true },
+      otp: { type: "string", required: true, min: 6, max: 6 },
+    });
+    if (!/^\d{6}$/.test(data.otp)) {
+      throw new HttpError(422, "invalid_otp", "The code is incorrect or expired.");
+    }
+
+    const now = utcTimestamp();
+    const row = ctx.db.prepare(
+      `SELECT id, user_id, otp_hash
+       FROM password_reset_otps
+       WHERE email = ? AND used_at IS NULL AND expires_at > ? AND attempt_count < ?
+       ORDER BY created_at DESC, id DESC
+       LIMIT 1`,
+    ).get(data.email, now, PASSWORD_RESET_OTP_MAX_ATTEMPTS);
+    if (!row) throw new HttpError(422, "invalid_otp", "The code is incorrect or expired.");
+
+    const submittedHash = hashPasswordResetOtp(data.otp, ctx.config.jwtSecret);
+    if (!matchesPasswordResetOtp(row.otp_hash, submittedHash)) {
+      tx(ctx.db, () => {
+        ctx.db.prepare(
+          `UPDATE password_reset_otps
+           SET attempt_count = attempt_count + 1,
+               used_at = CASE WHEN attempt_count + 1 >= ? THEN ? ELSE used_at END
+           WHERE id = ? AND used_at IS NULL AND expires_at > ? AND attempt_count < ?`,
+        ).run(
+          PASSWORD_RESET_OTP_MAX_ATTEMPTS,
+          now,
+          row.id,
+          now,
+          PASSWORD_RESET_OTP_MAX_ATTEMPTS,
+        );
+      });
+      throw new HttpError(422, "invalid_otp", "The code is incorrect or expired.");
+    }
+
+    const resetToken = randomToken();
+    const resetExpiresAt = utcAfter(PASSWORD_RESET_OTP_TTL_MINUTES);
+    tx(ctx.db, () => {
+      const consumed = ctx.db.prepare(
+        `UPDATE password_reset_otps SET used_at = ?
+         WHERE id = ? AND used_at IS NULL AND expires_at > ? AND attempt_count < ?`,
+      ).run(now, row.id, now, PASSWORD_RESET_OTP_MAX_ATTEMPTS);
+      if (consumed.changes !== 1) {
+        throw new HttpError(422, "invalid_otp", "The code is incorrect or expired.");
+      }
+      ctx.db.prepare(
+        "UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL",
+      ).run(now, row.user_id);
+      ctx.db.prepare(
+        `INSERT INTO password_reset_tokens (user_id, token_hash, expires_at, otp_id)
+         VALUES (?, ?, ?, ?)`,
+      ).run(row.user_id, hashToken(resetToken), resetExpiresAt, row.id);
+    });
+    return { resetToken };
   });
 
   router.post("/api/auth/reset-password", (ctx) => {
     const data = parse(ctx.body, {
-      token: { type: "string", required: true, min: 20, max: 200 },
+      resetToken: { type: "string", required: true, min: 20, max: 200 },
       newPassword: { type: "password", required: true },
+      confirmPassword: { type: "string", required: true, max: 128 },
     });
+    if (data.newPassword !== data.confirmPassword) {
+      throw new HttpError(422, "password_mismatch", "Passwords do not match.", {
+        confirmPassword: "Does not match",
+      });
+    }
+    const now = utcTimestamp();
     const row = ctx.db.prepare(
       `SELECT * FROM password_reset_tokens
-       WHERE token_hash = ? AND used_at IS NULL AND expires_at > datetime('now')`,
-    ).get(hashToken(data.token));
+       WHERE token_hash = ? AND otp_id IS NOT NULL AND used_at IS NULL AND expires_at > ?`,
+    ).get(hashToken(data.resetToken), now);
     if (!row) throw new HttpError(422, "invalid_reset_token", "This password reset link is invalid or expired.");
     tx(ctx.db, () => {
+      const consumed = ctx.db.prepare(
+        `UPDATE password_reset_tokens SET used_at = ?
+         WHERE id = ? AND otp_id IS NOT NULL AND used_at IS NULL AND expires_at > ?`,
+      ).run(now, row.id, now);
+      if (consumed.changes !== 1) {
+        throw new HttpError(422, "invalid_reset_token", "This password reset link is invalid or expired.");
+      }
       ctx.db.prepare("UPDATE users SET password_hash = ?, session_version = session_version + 1 WHERE id = ?").run(hashPassword(data.newPassword), row.user_id);
-      ctx.db.prepare("UPDATE password_reset_tokens SET used_at = datetime('now') WHERE id = ? AND used_at IS NULL").run(row.id);
+      ctx.db.prepare(
+        "UPDATE password_reset_tokens SET used_at = ? WHERE user_id = ? AND used_at IS NULL",
+      ).run(now, row.user_id);
+      ctx.db.prepare(
+        "UPDATE password_reset_otps SET used_at = ? WHERE user_id = ? AND used_at IS NULL",
+      ).run(now, row.user_id);
     });
     return { message: "Your password has been reset. Please sign in again." };
   });

@@ -81,6 +81,7 @@ export class PostgresDatabase {
     if (!response.ok) {
       const error = new Error(response.error.message);
       Object.assign(error, response.error);
+      if (typeof request.sql === "string") error.sql = request.sql;
       throw error;
     }
     return revive(response.result);

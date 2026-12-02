@@ -5,6 +5,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useAuth } from "@/components/auth/auth-provider";
 import { PageHeader } from "@/components/ui/empty-state";
 import { apiRequest, getAppointments, sendConversationImage } from "@/lib/appointments";
+import { sortContactsByLastMessage } from "@/lib/chat-order";
 
 type ChatRole = "patient" | "admin";
 type Conversation = {
@@ -133,6 +134,16 @@ export function ChatInbox({ role }: { role: ChatRole }) {
     [activeContactId, conversations, role],
   );
   const activeConversationId = activeConversation?.id ?? null;
+  const sortedContacts = useMemo(
+    () => sortContactsByLastMessage(
+      contacts,
+      conversations.map((conversation) => ({
+        contactId: role === "patient" ? conversation.dentist.id : conversation.patient.id,
+        lastMessageAt: conversation.lastMessageAt,
+      })),
+    ),
+    [contacts, conversations, role],
+  );
 
   useEffect(() => {
     if (!activeConversationId) return;
@@ -305,15 +316,15 @@ export function ChatInbox({ role }: { role: ChatRole }) {
 
       {notice ? <p role="status" className="mb-4 rounded-lg bg-success/10 px-4 py-3 text-[13px] text-success">{notice}</p> : null}
       {error ? <p role="alert" className="mb-4 rounded-lg bg-danger/10 px-4 py-3 text-[13px] text-danger">{error}</p> : null}
-      <section className="grid min-h-[520px] overflow-hidden rounded-card border border-border bg-white shadow-card md:grid-cols-[260px_minmax(0,1fr)]">
-        <aside className="border-b border-divider md:border-b-0 md:border-r">
-          <h2 className="border-b border-divider px-4 py-3 text-[13px] font-semibold text-heading">
+      <section className="grid h-[560px] min-h-0 grid-rows-[220px_minmax(0,1fr)] overflow-hidden rounded-card border border-border bg-white shadow-card md:grid-cols-[260px_minmax(0,1fr)] md:grid-rows-1">
+        <aside className="flex min-h-0 flex-col overflow-hidden border-b border-divider md:border-b-0 md:border-r">
+          <h2 className="sticky top-0 z-10 shrink-0 border-b border-divider bg-white px-4 py-3 text-[13px] font-semibold text-heading">
             {role === "patient" ? "Dentists from your bookings" : "Patients from your bookings"}
           </h2>
           {loading ? <p className="p-4 text-[12px] text-muted">Loading…</p> : null}
           {!loading && !contacts.length ? <p className="p-4 text-[12px] text-muted">Contacts appear here after an appointment is booked.</p> : null}
-          <nav className="max-h-[300px] overflow-y-auto md:max-h-[470px]" aria-label="Chat contacts">
-            {contacts.map((contact) => {
+          <nav className="min-h-0 flex-1 overflow-y-auto" aria-label="Chat contacts">
+            {sortedContacts.map((contact) => {
               const conversation = conversations.find((item) => role === "patient"
                 ? item.dentist.id === contact.id
                 : item.patient.id === contact.id);
@@ -334,12 +345,12 @@ export function ChatInbox({ role }: { role: ChatRole }) {
             })}
           </nav>
         </aside>
-        <div className="flex min-h-[500px] min-w-0 flex-col">
-          <div className="border-b border-divider px-4 py-3">
+        <div className="flex min-h-0 min-w-0 flex-col overflow-hidden">
+          <div className="shrink-0 border-b border-divider px-4 py-3">
             <h2 className="text-[13px] font-semibold text-heading">{activeContact?.name ?? "Select a contact"}</h2>
             {activeContact ? <p className="text-[11px] text-muted">{activeContact.secondary}</p> : null}
           </div>
-          <div className="flex-1 space-y-3 overflow-y-auto bg-page/50 p-4">
+          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto bg-page/50 p-4">
             {activeContact && !activeConversationId ? <p className="text-[12px] text-muted">Opening private chat…</p> : null}
             {activeConversationId && !messages.length ? <p className="text-center text-[12px] text-muted">Start the conversation.</p> : null}
             {activeConversationId ? messages.map((item) => {
@@ -396,7 +407,7 @@ export function ChatInbox({ role }: { role: ChatRole }) {
               );
             }) : null}
           </div>
-          <form onSubmit={sendMessage} className="border-t border-divider p-3">
+          <form onSubmit={sendMessage} className="shrink-0 border-t border-divider p-3">
             {messageImage ? <p className="mb-2 text-[11px] text-muted">Attached: {messageImage.name} · <button type="button" onClick={() => setMessageImage(null)} className="text-danger underline">Remove</button></p> : null}
             <div className="flex gap-2">
             <label className="inline-flex cursor-pointer items-center rounded-btn border border-border px-3 py-2 text-[12px] font-semibold text-heading hover:border-primary" aria-label="Attach image">

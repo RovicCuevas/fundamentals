@@ -31,10 +31,10 @@ export const clerkNav: NavItem[] = [
 ];
 
 export const adminNav: NavItem[] = [
+  { href: "/admin", label: "Admin Analytics & Capacity", icon: "barChart" },
   { href: "/admin/schedule", label: "Appointment Calendar", icon: "calendarDays" },
   { href: "/admin/walk-ins", label: "Walk-in Booking", icon: "userPlus" },
   { href: "/admin/messages", label: "Patient Messages", icon: "messages" },
   { href: "/admin/clinic-setup", label: "Clinic Setup", icon: "settings" },
   { href: "/admin/workspace", label: "Chairside Clinical Workspace", icon: "stethoscope" },
-  { href: "/admin", label: "Admin Analytics & Capacity", icon: "barChart" },
 ];

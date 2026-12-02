@@ -474,7 +474,29 @@ export default function register(router) {
     const row = ctx.db.prepare("SELECT * FROM appointment_payments WHERE provider_checkout_id = ?").get(providerId);
     if (row && event.type === "checkout_session.payment.paid") await syncPayment(ctx, row);
     if (row && ["checkout_session.payment.failed", "payment.failed"].includes(event.type)) {
-      ctx.db.prepare("UPDATE appointment_payments SET status = 'failed', updated_at = datetime('now') WHERE appointment_id = ? AND status = 'pending'").run(row.appointment_id);
+      const failed = ctx.db.prepare(
+        "UPDATE appointment_payments SET status = 'failed', updated_at = datetime('now') WHERE appointment_id = ? AND status = 'pending'",
+      ).run(row.appointment_id);
+      if (failed.changes) {
+        const patientUserId = ctx.db.prepare(
+          "SELECT p.user_id FROM appointments a JOIN patients p ON p.id = a.patient_id WHERE a.id = ?",
+        ).get(row.appointment_id)?.user_id;
+        if (patientUserId) {
+          try {
+            await ctx.app.notifier.send({
+              userId: patientUserId,
+              appointmentId: row.appointment_id,
+              template: "payment_failed",
+              dedupeKey: `appointment:${row.appointment_id}:payment-failed:email`,
+            });
+          } catch (error) {
+            console.error("Could not send payment-failure notification", {
+              appointmentId: row.appointment_id,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+      }
     }
     if (row && ["checkout_session.expired", "payment.expired"].includes(event.type)) {
       ctx.db.prepare("UPDATE appointment_payments SET status = 'expired', updated_at = datetime('now') WHERE appointment_id = ? AND status = 'pending'").run(row.appointment_id);
